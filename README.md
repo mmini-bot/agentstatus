@@ -25,4 +25,4 @@ document. Implementation starts with M1: the local wrapper slice.
 
 ## Licence
 
-See `LICENSE`.
+Apache License 2.0. See [`LICENSE`](LICENSE).

@@ -1,7 +1,7 @@
 # agent-status: Design Document (Revision 2)
 
 Status: Approved 2026-12-27
-Licence: pending decision (MIT proposed)
+Licence: Apache-2.0
 Repository: public
 
 ## Decision record (2026-12-27)
