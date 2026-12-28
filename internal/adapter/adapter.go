@@ -325,6 +325,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			killTimer.Stop()
 		}
 	}()
+	// Record one process sample before the first ticker interval so the
+	// endpoint never reports the process as unknown right after start.
+	_ = observeSampleReporter(reporter, sampleProcess(pid, startTime), startTime, time.Now())
 	ctxDone := ctx.Done()
 	for !exited {
 		select {
