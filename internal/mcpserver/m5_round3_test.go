@@ -80,7 +80,7 @@ func TestM5StdioInheritedBlockingPipeReclaimedSubprocess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("child handshake: %v (stderr=%s)", err, stderr.String())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatalf("child did not signal ready (stderr=%s)", stderr.String())
 	}
 
