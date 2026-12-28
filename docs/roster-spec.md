@@ -1,11 +1,6 @@
-I couldn't read `/tmp/as-design.md` because permission to read it was denied. I wrote this specification from the requirements in your request alone. Before publishing, check two things against design sections 5.4, 5.5 and 10 M4: the default scope labels in section 5.2, and the role-baseline rule in section 5.3.
-
----
-
 # AgentStatus roster and request authentication, version 1
 
 Status: specification, version 1
-Suggested location: docs/roster-spec.md
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT and MAY are to be interpreted as described in RFC 2119 and RFC 8174 when, and only when, they appear in all capitals.
 
