@@ -1,0 +1,30 @@
+ARCH-542-v1.0.1-5b6de89 test evidence (maintainer: mmini, 2026-12-28 UTC)
+
+Base:  6a7871483165e0a60f4679b16b5f17eb45430cca (v1.0.0)
+Head:  5b6de8966d3c2d40013029104bc14cbfa61d9c3b
+
+Local (macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor, GOPROXY=off):
+  gofmt -l .            -> empty
+  go vet ./...          -> clean
+  CGO_ENABLED=0 go build ./... -> ok
+  go test -count=1 ./... -> ok (all packages)
+  go test -race -count=1 ./internal/policy ./internal/notifier ./internal/mcpserver ./internal/roster ./internal/redact ./internal/pinning ./roster ./rosterauth -> ok
+
+GitHub CI on 5b6de8966d3c2d40013029104bc14cbfa61d9c3b (run 52348598273):
+  test        success
+  race        success
+  shim-python success
+  fuzz        success
+
+New tests in this change:
+  internal/mcpserver/subscription_rotation_test.go
+    TestM5RosterSubscriptionClosesOnNodeKeyRotation
+  internal/policy/reauthorize_test.go
+    TestRosterReauthorizeNodeKeyRotationAndMissingKey
+  roster/public_test.go
+    TestVerifierWithoutNewVerifierAcceptsCredentialRoster
+  internal/mcpserver/server_test.go
+    TestHTTPRequestBodyReadTimeout
+
+Independent automated review before this handoff: PASS (round 1 on ad52f530
+plus the two CI-only commits; no blocking findings).
