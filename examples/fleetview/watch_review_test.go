@@ -905,17 +905,6 @@ func TestWatchSessionCleanupOnAbandonedSessions(t *testing.T) {
 		saA1 := env.selectAgent(t, "a1")
 		events := make(chan watchEvent, 16)
 		agent := env.newAgent(t, saA1, events, nil)
-		var faulted sync.Once
-		fake.setFault(func(method, sid string) *watchFault {
-			if method == "resources/read" && sid == "s1" {
-				var fault *watchFault
-				faulted.Do(func() {
-					fault = &watchFault{status: http.StatusForbidden, errCode: "credential_expired"}
-				})
-				return fault
-			}
-			return nil
-		})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
@@ -930,6 +919,17 @@ func TestWatchSessionCleanupOnAbandonedSessions(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("no initial event")
 		}
+		var faulted sync.Once
+		fake.setFault(func(method, sid string) *watchFault {
+			if method == "resources/read" && sid == "s1" {
+				var fault *watchFault
+				faulted.Do(func() {
+					fault = &watchFault{status: http.StatusForbidden, errCode: "credential_expired"}
+				})
+				return fault
+			}
+			return nil
+		})
 		fake.notifyUpdate()
 		waitCondition(t, 8*time.Second, "session s1 deletion after auth failure", func() bool {
 			return fake.deletedSessions()["s1"] > 0
