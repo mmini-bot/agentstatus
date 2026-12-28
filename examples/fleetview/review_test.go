@@ -262,7 +262,9 @@ func TestReviewRefusalHeaderCodeIsSanitized(t *testing.T) {
 		t.Fatalf("refusal result = %+v, want auth:unknown_error", res)
 	}
 	var textOut, jsonOut bytes.Buffer
-	writeText(&textOut, []agentResult{res})
+	if err := writeText(&textOut, []agentResult{res}); err != nil {
+		t.Fatal(err)
+	}
 	if err := writeJSON(&jsonOut, []agentResult{res}); err != nil {
 		t.Fatal(err)
 	}

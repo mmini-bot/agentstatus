@@ -643,14 +643,19 @@ request with a fresh `AgentStatus-Auth` header and applies the same TLS 1.3
 pinning or standard-validation rules. The internal compatibility helpers
 mirror the same target, dialer and roster-client behavior for in-tree tests.
 
-## Fleet-view example (M5 S5-S6)
+## Fleet-view example (M5 S5-S6, S9)
 
-The one-shot example consumer lives in
+The example consumer lives in
 [`examples/fleetview`](examples/fleetview/README.md). It verifies a roster
 locally, signs every MCP request over pinned HTTPS and prints a text table or
-`--json` array. Build it with `go build ./examples/fleetview`; see its README
-for usage, input formats, exit codes and what it must not do. `--watch` is
-scheduled for M5 slice S9.
+`--json` array. With `--watch` it keeps one session per selected agent,
+subscribes to `status://self` over the public MCP subscriptions interface,
+redraws on each `notifications/resources/updated`, emits one JSON object per
+change (NDJSON) with `--json`, re-sessions on a closing marker or session
+404, shows unknown while reconnecting with 1 s to 60 s backoff, is capped at
+64 agents, and deletes every session on Ctrl-C before exiting 0. Build it with
+`go build ./examples/fleetview`; see its README for usage, input formats,
+exit codes and what it must not do.
 
 ## Init system files
 

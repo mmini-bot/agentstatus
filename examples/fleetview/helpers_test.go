@@ -149,6 +149,7 @@ type rosterSpec struct {
 	issuedAt     time.Time
 	notAfter     time.Time
 	agentHolders []string
+	agents       []roster.Agent
 	credentials  []roster.Credential
 	revokedCreds []roster.RevokedCredential
 	revokedKeys  []roster.RevokedKey
@@ -159,6 +160,13 @@ func (s rosterSpec) roster(t *testing.T) *roster.Roster {
 	agents := []roster.Agent{
 		{ID: "a1", Node: "node-a", Holders: append([]string(nil), s.agentHolders...)},
 		{ID: "b1", Node: "node-b", Holders: []string{}},
+	}
+	if len(s.agents) > 0 {
+		agents = make([]roster.Agent, 0, len(s.agents))
+		for _, ag := range s.agents {
+			ag.Holders = append([]string(nil), ag.Holders...)
+			agents = append(agents, ag)
+		}
 	}
 	credentials := make([]roster.Credential, 0, len(s.credentials))
 	for _, c := range s.credentials {
@@ -227,20 +235,49 @@ func writeKeyFile(t *testing.T, dir, name string, priv ed25519.PrivateKey) strin
 }
 
 type testEndpoint struct {
-	t       *testing.T
-	svc     *mcpserver.Service
-	store   *endpoint.Store
-	ln      net.Listener
-	tlsLn   net.Listener
-	srv     *http.Server
-	addr    string
-	counter *atomic.Int64
+	t          *testing.T
+	svc        *mcpserver.Service
+	store      *endpoint.Store
+	ln         net.Listener
+	tlsLn      net.Listener
+	srv        *http.Server
+	addr       string
+	counter    *atomic.Int64
+	provider   *policy.RosterProvider
+	agentID    string
+	nodeID     string
+	rosterPath string
+	anchorPath string
 
-	mu       sync.Mutex
-	cert     tls.Certificate
-	stopped  bool
-	stopOnce sync.Once
+	mu         sync.Mutex
+	cert       tls.Certificate
+	stopped    bool
+	stopOnce   sync.Once
+	seenIDs    map[string]int
+	deletedIDs map[string]int
+	notFound   atomic.Int64
 }
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if s.status == 0 {
+		s.status = code
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(data []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	return s.ResponseWriter.Write(data)
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 func listenTCP(t *testing.T) net.Listener {
 	t.Helper()
@@ -302,7 +339,9 @@ func startEndpoint(t *testing.T, ln net.Listener, cert tls.Certificate, agentID,
 	}
 	e := &testEndpoint{
 		t: t, svc: svc, store: store, ln: ln, addr: ln.Addr().String(),
-		counter: counter, cert: cert,
+		counter: counter, cert: cert, provider: provider,
+		agentID: agentID, nodeID: nodeID, rosterPath: rosterPath, anchorPath: anchorPath,
+		seenIDs: map[string]int{}, deletedIDs: map[string]int{},
 	}
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -319,7 +358,23 @@ func startEndpoint(t *testing.T, ln net.Listener, cert tls.Certificate, agentID,
 	e.srv = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			counter.Add(1)
-			handler.ServeHTTP(w, r)
+			if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
+				e.mu.Lock()
+				e.seenIDs[sid]++
+				e.mu.Unlock()
+			}
+			sw := &statusRecorder{ResponseWriter: w}
+			handler.ServeHTTP(sw, r)
+			if sw.status == http.StatusNotFound {
+				e.notFound.Add(1)
+			}
+			if r.Method == http.MethodDelete && sw.status >= 200 && sw.status < 300 {
+				if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
+					e.mu.Lock()
+					e.deletedIDs[sid]++
+					e.mu.Unlock()
+				}
+			}
 		}),
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
@@ -328,6 +383,51 @@ func startEndpoint(t *testing.T, ln net.Listener, cert tls.Certificate, agentID,
 		e.stop()
 	})
 	return e
+}
+
+func (e *testEndpoint) restart() *testEndpoint {
+	e.t.Helper()
+	addr := e.addr
+	cert := e.cert
+	e.stop()
+	var ln net.Listener
+	var err error
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ln, err = net.Listen("tcp", addr)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("restart listen on %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return startEndpoint(e.t, ln, cert, e.agentID, e.nodeID, e.rosterPath, e.anchorPath, e.counter)
+}
+
+func (e *testEndpoint) reloadRoster() error {
+	return e.provider.Reload()
+}
+
+func (e *testEndpoint) deletedSessions() map[string]int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]int, len(e.deletedIDs))
+	for k, v := range e.deletedIDs {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *testEndpoint) seenSessions() map[string]int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]int, len(e.seenIDs))
+	for k, v := range e.seenIDs {
+		out[k] = v
+	}
+	return out
 }
 
 func (e *testEndpoint) setCert(cert tls.Certificate) {
@@ -356,6 +456,7 @@ type fleetRig struct {
 	keyPath    string
 	addrA      string
 	addrB      string
+	baseSpec   rosterSpec
 	endpoints  map[string]*testEndpoint
 
 	mu      sync.Mutex
@@ -419,6 +520,7 @@ func startFleetRig(t *testing.T, baseMutator func(*rosterSpec), e2Mutator func(*
 	return &fleetRig{
 		dir: dir, rosterPath: rosterPath, anchorPath: anchorPath, keyPath: keyPath,
 		addrA: lnA.Addr().String(), addrB: lnB.Addr().String(),
+		baseSpec:  base,
 		endpoints: map[string]*testEndpoint{"a1": epA, "b1": epB},
 		counter:   map[string]*atomic.Int64{"a1": counterA, "b1": counterB},
 	}

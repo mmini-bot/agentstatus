@@ -314,9 +314,12 @@ func classifyError(err error) string {
 	return "protocol_error"
 }
 
-func writeText(w io.Writer, results []agentResult) {
+func writeText(w io.Writer, results []agentResult) error {
 	tw := newTabWriter(w)
-	fmt.Fprintln(tw, "AGENT\tNODE\tLVL\tSTATE\tSINCE\tHB_AGE\tPHASE\tSTEP\tHANG\tNOTE")
+	var firstErr error
+	if _, err := fmt.Fprintln(tw, "AGENT\tNODE\tLVL\tSTATE\tSINCE\tHB_AGE\tPHASE\tSTEP\tHANG\tNOTE"); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	for _, r := range results {
 		lvl := "-"
 		if r.Level != nil {
@@ -362,10 +365,15 @@ func writeText(w io.Writer, results []agentResult) {
 		if r.Error != nil {
 			note = *r.Error
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.AgentID, r.Node, lvl, state, since, hbAge, phase, step, hang, note)
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.AgentID, r.Node, lvl, state, since, hbAge, phase, step, hang, note); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	_ = tw.Flush()
+	if err := tw.Flush(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 func writeJSON(w io.Writer, results []agentResult) error {

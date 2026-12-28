@@ -250,6 +250,9 @@ func (c *rpcClient) initialize(ctx context.Context) (serverCaps, error) {
 		c.protocolVersion = mcpProtocolVersion
 	}
 	if err := c.notify(ctx, "notifications/initialized", map[string]any{}); err != nil {
+		if isSession404(err) {
+			return serverCaps{}, &setupSession404Error{err: err}
+		}
 		return serverCaps{}, err
 	}
 	return serverCaps{

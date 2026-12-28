@@ -257,8 +257,7 @@ func TestTableAndJSONGoldens(t *testing.T) {
 	}
 
 	checkGolden(t, "golden_table.txt", func(w *strings.Builder) error {
-		writeText(w, results)
-		return nil
+		return writeText(w, results)
 	})
 
 	checkGolden(t, "golden_results.json", func(w *strings.Builder) error {
@@ -355,7 +354,7 @@ func TestRunUsageErrors(t *testing.T) {
 		{"--roster", "r", "--anchor", "a", "--key", "k", "--node", "n", "--cred", "bad cred"},
 		{"--roster", "r", "--anchor", "a", "--key", "k", "--node", "n", "--parallel", "0"},
 		{"--roster", "r", "--anchor", "a", "--key", "k", "--node", "n", "--state", "bogus"},
-		{"--roster", "r", "--anchor", "a", "--key", "k", "--node", "n", "--watch"},
+		{"--roster", "r", "--anchor", "a", "--key", "k", "--node", "n", "--bogus"},
 	}
 	for _, args := range cases {
 		var out, errOut strings.Builder

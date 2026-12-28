@@ -28,6 +28,7 @@ const usageText = `Usage: fleetview --roster FILE (--anchor FILE | --prev FILE..
                  [--addr AGENT=HOST:PORT]... [--addr-file FILE] [--path /mcp]
                  [--cred auto|none|ID] [--scope-table FILE] [--skew 60s]
                  [--timeout 5s] [--parallel 8] [--json] [--include-sensitive]
+                 [--watch]
 `
 
 type listFlag struct {
@@ -74,6 +75,7 @@ type options struct {
 	parallel         int
 	jsonOutput       bool
 	includeSensitive bool
+	watch            bool
 }
 
 type usageError struct {
@@ -160,8 +162,9 @@ func parseOptions(args []string, stderr io.Writer) (*options, error) {
 	fs.DurationVar(&opts.skew, "skew", 60*time.Second, "clock skew for roster and credential windows")
 	fs.DurationVar(&opts.timeout, "timeout", 5*time.Second, "per-agent timeout")
 	fs.IntVar(&opts.parallel, "parallel", 8, "maximum concurrent agent queries")
-	fs.BoolVar(&opts.jsonOutput, "json", false, "emit a JSON array")
+	fs.BoolVar(&opts.jsonOutput, "json", false, "emit JSON (array once, NDJSON with --watch)")
 	fs.BoolVar(&opts.includeSensitive, "include-sensitive", false, "include the sensitive status block")
+	fs.BoolVar(&opts.watch, "watch", false, "watch agents using status://self subscriptions")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, err
@@ -280,8 +283,18 @@ func execute(opts *options, stdout, stderr io.Writer, now func() time.Time) int 
 		fmt.Fprintf(stderr, "fleetview: %s\n", err.Error())
 		return 3
 	}
+	if opts.watch && len(selected) > watchMaxAgents {
+		fmt.Fprintf(stderr, "fleetview: --watch selection has %d agents; the limit is %d\n", len(selected), watchMaxAgents)
+		return 2
+	}
 	if len(selected) == 0 {
 		fmt.Fprintln(stderr, "fleetview: no agents selected")
+		if opts.watch {
+			return 0
+		}
+	}
+	if opts.watch {
+		return watchSelected(opts, snap, priv, scopeTable, selected, stdout, stderr, now)
 	}
 	stateSet := map[string]bool{}
 	for _, s := range opts.states {
@@ -307,7 +320,10 @@ func execute(opts *options, stdout, stderr io.Writer, now func() time.Time) int 
 			return 1
 		}
 	} else {
-		writeText(stdout, display)
+		if err := writeText(stdout, display); err != nil {
+			fmt.Fprintf(stderr, "fleetview: %v\n", err)
+			return 1
+		}
 	}
 	for _, r := range results {
 		if !r.Reachable || r.Level == nil || *r.Level < 1 {
