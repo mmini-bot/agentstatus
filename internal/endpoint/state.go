@@ -2,6 +2,7 @@ package endpoint
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,9 +11,11 @@ import (
 
 // Default thresholds from DESIGN-v2 section 7.
 const (
-	DefaultStaleAfter = 15 * time.Second
-	DefaultLostAfter  = 60 * time.Second
-	DefaultHangAfter  = 10 * time.Minute
+	DefaultStaleAfter    = 15 * time.Second
+	DefaultLostAfter     = 60 * time.Second
+	DefaultHangAfter     = 10 * time.Minute
+	DefaultToolHangAfter = 30 * time.Minute
+	MaxToolHangAfter     = 2 * time.Hour
 )
 
 // ProcessObservation is the result of one process check. Only confirmed
@@ -41,6 +44,7 @@ type Inputs struct {
 	LastOutputAt    time.Time
 	LastCPUChangeAt time.Time
 	HangAfter       time.Duration
+	ToolHangAfter   time.Duration
 	StaleAfter      time.Duration
 	LostAfter       time.Duration
 
@@ -54,6 +58,7 @@ type Inputs struct {
 	ActivityDeclared     bool
 	BusySince            time.Time
 	LastProgressChangeAt time.Time
+	ProgressPhase        string
 }
 
 func normalizeDurations(in Inputs) Inputs {
@@ -65,6 +70,12 @@ func normalizeDurations(in Inputs) Inputs {
 	}
 	if in.HangAfter <= 0 {
 		in.HangAfter = DefaultHangAfter
+	}
+	if in.ToolHangAfter <= 0 {
+		in.ToolHangAfter = DefaultToolHangAfter
+	}
+	if in.ToolHangAfter > MaxToolHangAfter {
+		in.ToolHangAfter = MaxToolHangAfter
 	}
 	return in
 }
@@ -340,7 +351,11 @@ func adapterHangSuspected(in Inputs, now time.Time) bool {
 		if ref.IsZero() {
 			return false
 		}
-		return now.Sub(ref) > in.HangAfter
+		threshold := in.HangAfter
+		if isToolPhase(in.ProgressPhase) {
+			threshold = in.ToolHangAfter
+		}
+		return now.Sub(ref) > threshold
 	}
 	// Generic wrapper activity rule. It requires explicit activity evidence
 	// (output and CPU timestamps). An adapter that only declared heartbeat (or
@@ -364,6 +379,10 @@ func adapterHangSuspected(in Inputs, now time.Time) bool {
 	return outAge > in.HangAfter && cpuAge > in.HangAfter
 }
 
+func isToolPhase(phase string) bool {
+	return phase == "tool" || strings.HasPrefix(phase, "tool:")
+}
+
 func laterTime(a, b time.Time) time.Time {
 	if b.After(a) {
 		return b
@@ -373,11 +392,12 @@ func laterTime(a, b time.Time) time.Time {
 
 // Config configures a Store.
 type Config struct {
-	AgentID    string
-	StaleAfter time.Duration
-	LostAfter  time.Duration
-	HangAfter  time.Duration
-	Now        func() time.Time
+	AgentID       string
+	StaleAfter    time.Duration
+	LostAfter     time.Duration
+	HangAfter     time.Duration
+	ToolHangAfter time.Duration
+	Now           func() time.Time
 	// AdapterTracking enables the full M2 adapter-aware state machine
 	// (unresponsive, unobserved, declared progress hang detection). The M1
 	// embedded wrapper leaves it false to keep its fail-closed behaviour.
@@ -469,6 +489,12 @@ func NewStore(cfg Config) *Store {
 	if cfg.HangAfter <= 0 {
 		cfg.HangAfter = DefaultHangAfter
 	}
+	if cfg.ToolHangAfter <= 0 {
+		cfg.ToolHangAfter = DefaultToolHangAfter
+	}
+	if cfg.ToolHangAfter > MaxToolHangAfter {
+		cfg.ToolHangAfter = MaxToolHangAfter
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -537,6 +563,7 @@ func (s *Store) inputsLocked(now time.Time) Inputs {
 		LastOutputAt:    s.lastOutputAt,
 		LastCPUChangeAt: s.lastCPUChangeAt,
 		HangAfter:       s.cfg.HangAfter,
+		ToolHangAfter:   s.cfg.ToolHangAfter,
 		StaleAfter:      s.cfg.StaleAfter,
 		LostAfter:       s.cfg.LostAfter,
 
@@ -547,6 +574,7 @@ func (s *Store) inputsLocked(now time.Time) Inputs {
 		ActivityDeclared:     s.activityDeclared,
 		BusySince:            s.busySince,
 		LastProgressChangeAt: s.lastProgressAt,
+		ProgressPhase:        s.progress.Phase,
 	}
 }
 

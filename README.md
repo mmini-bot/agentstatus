@@ -5,7 +5,7 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M4 roster policy backend, helper commands and transport security, M5 S0-S4 resource subscriptions, M5 S5-S6 public roster packages and fleetview, and M5 S7 adapter-check and the adapter guide implemented.**
+Status: **M4 roster policy backend, helper commands and transport security, M5 S0-S4 resource subscriptions, M5 S5-S6 public roster packages and fleetview, M5 S7 adapter-check and the adapter guide, and M5 S8 the Hermes Agent reference adapter implemented.**
 The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md), the M5
 design in [`docs/design/M5-design.md`](docs/design/M5-design.md), its SDK
 findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), and
@@ -37,6 +37,9 @@ agentstatus register --agent-id <id> --pid <pid> # dynamic registration client
 agentstatus token new [flags]                    # static token generator
 agentstatus roster <command> [flags]             # roster helper commands
 agentstatus adapter-check [flags] -- <cmd>       # adapter contract checker
+agentstatus adapter hermes [flags] -- <cmd>      # Hermes Agent reference sidecar
+agentstatus adapter hermes print-shim            # print the Python plugin shim
+agentstatus adapter hermes install-shim --dir D  # install the shim and manifest
 ```
 
 ## Build
@@ -405,6 +408,31 @@ checklist and testing instructions are in
 [`docs/adapters.md`](docs/adapters.md). The reference tables in that guide are
 generated from the endpoint field definitions and the adapter schema by
 `go generate ./internal/adapter`; a test fails if the committed tables drift.
+
+### Hermes Agent reference adapter (M5 S8)
+
+The reference adapter for Hermes Agent is a Go sidecar plus a thin
+standard-library Python plugin shim:
+
+```sh
+agentstatus adapter hermes --agent-id agent-build \
+  --adapter-socket ./run/agents/agent-build/adapter.sock \
+  [--operator NAME] [--tool-hang-after 30m] [--shim-wait 10s] \
+  -- hermes [args...]
+```
+
+The sidecar is the parent of the harness, creates a private event socket
+exported as `AGENTSTATUS_HERMES_EVENTS`, validates the version-1 shim events,
+and reports hello/heartbeat/progress/runtime/operator to the endpoint socket
+(or registers with `--register` using harness kind `hermes-agent`). The shim
+is installed with `agentstatus adapter hermes install-shim --dir DIR` (or
+printed with `print-shim`); it binds only Hermes observer hooks, hashes session
+ids, never forwards prompts, messages, arguments, results or paths, and fails
+loudly if the verified hook surface is missing. The shim never sends
+`summary` or `work_items`. See
+[`adapters/hermes/README.md`](adapters/hermes/README.md), the worked example
+in part 10 of [`docs/adapters.md`](docs/adapters.md), and the verified surface
+in [`adapters/hermes/SURFACE.md`](adapters/hermes/SURFACE.md).
 
 ### Runtime directory layout
 

@@ -143,6 +143,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		StaleAfter:      cfg.StaleAfter.Std(),
 		LostAfter:       cfg.LostAfter.Std(),
 		HangAfter:       cfg.HangAfter.Std(),
+		ToolHangAfter:   cfg.ToolHangAfter.Std(),
 		AdapterTracking: true,
 		Redactor:        redactor,
 	})

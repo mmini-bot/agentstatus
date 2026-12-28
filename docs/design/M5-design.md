@@ -719,9 +719,14 @@ Each event is one JSON object per line. Every event carries `v` (1) and `ts`
 | `session_start` | `session` (opaque id, hashed by the shim to 16 hex characters) | session start |
 | `turn_start` | `session` | before the first LLM call of a turn, or the user-message hook |
 | `llm_start` / `llm_end` | `session`, `model` | LLM call before and after |
-| `tool_start` / `tool_end` | `session`, `tool` (tool name only), `ok` (on end) | tool call before and after |
-| `turn_end` | `session` | turn completion |
+| `tool_start` / `tool_end` | `session`, `tool` (tool name only), `ok` (on end), optional `blocked` (`true` on a blocked finish that never started) | tool call before and after |
+| `turn_end` | `session` | quiet-period turn completion after model/stream/tool observers with no active or proposed tool |
 | `session_end` | `session` | session end |
+
+The optional `blocked` member on `tool_end` distinguishes a blocked proposal
+that never started from a running tool finishing. The sidecar keeps the
+version-1 schema: a blocked `tool_end` never consumes a running invocation,
+including a parallel invocation with the same tool name.
 
 **Privacy rule.** The shim never forwards:
 
@@ -788,18 +793,19 @@ fuller `hello`. Design 7.3 allows a fresh `hello`. The result is one brief
 #### 3.2.6 Installation and configuration
 
 1. Install Hermes Agent normally.
-2. Run `agentstatus adapter hermes print-shim > agentstatus_shim.py`, then
-   place the file in Hermes Agent's plugin directory and enable it, following
-   the plugin mechanism confirmed in S8.0.
-
-   An `install-shim --dir DIR` helper writes the file. It refuses to
-   overwrite an existing file and never edits Hermes configuration files.
+2. Run `agentstatus adapter hermes install-shim --dir DIR` to write the
+   verified plugin layout (`plugin.yaml` plus `__init__.py`), or print the
+   module source with `print-shim` and place it as `__init__.py` next to
+   `plugin.yaml`. The helper refuses to overwrite an existing file and never
+   edits Hermes configuration files. Enable it following the plugin mechanism
+   confirmed in S8.0.
 3. Start the harness through the sidecar, as in 3.2.1, or register it in the
    supervisor's static configuration with harness kind `hermes-agent`.
 4. Optionally set per-harness thresholds in the registration:
    `stale`, `lost`, `hang_after` and `tool_hang_after`.
 
-The shim file lives at `adapters/hermes/shim/agentstatus_shim.py`. It is
+The shim source lives at `adapters/hermes/shim/agentstatus_shim.py` and is
+installed as the plugin module `__init__.py` beside `plugin.yaml`. It is
 embedded into the binary with `embed`. It uses only the Python standard
 library.
 

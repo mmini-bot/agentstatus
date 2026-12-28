@@ -29,6 +29,7 @@ const AdapterSocketEnv = "AGENTSTATUS_ADAPTER_SOCKET"
 const (
 	checkDefaultDuration       = 30 * time.Second
 	checkMaxHeartbeatInterval  = endpoint.DefaultStaleAfter / 3
+	checkHeartbeatTolerance    = 100 * time.Millisecond
 	checkCoalesceMinInterval   = time.Second
 	checkCoalesceTolerance     = 100 * time.Millisecond
 	checkChildShutdownGrace    = 2 * time.Second
@@ -563,10 +564,11 @@ func (r *checkRun) observeHeartbeat(cs *checkConn, at time.Time) {
 	}
 	if !ref.IsZero() {
 		gap := at.Sub(ref)
-		if gap > checkMaxHeartbeatInterval {
+		limit := checkMaxHeartbeatInterval + checkHeartbeatTolerance
+		if gap > limit {
 			r.fail("heartbeat_interval", fmt.Sprintf(
-				"heartbeat gap %s exceeds %s (stale/3)",
-				gap.Round(time.Millisecond), checkMaxHeartbeatInterval))
+				"heartbeat gap %s exceeds %s (stale/3 plus %s scheduling tolerance)",
+				gap.Round(time.Millisecond), limit, checkHeartbeatTolerance))
 		}
 	}
 	cs.lastHB = at
@@ -722,10 +724,11 @@ func (r *checkRun) report(startAt, endAt time.Time) *CheckReport {
 		}
 		if !ref.IsZero() {
 			gap := endAt.Sub(ref)
-			if gap > checkMaxHeartbeatInterval {
+			limit := checkMaxHeartbeatInterval + checkHeartbeatTolerance
+			if gap > limit {
 				r.addFailureLocked("heartbeat_interval", fmt.Sprintf(
 					"no heartbeat for %s at end of run (maximum %s)",
-					gap.Round(time.Millisecond), checkMaxHeartbeatInterval))
+					gap.Round(time.Millisecond), limit))
 			}
 		}
 	}

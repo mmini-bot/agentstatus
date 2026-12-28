@@ -1,0 +1,3 @@
+name: agentstatus-hermes
+version: 0.1.0
+description: AgentStatus observer shim for the Hermes Agent plugin SDK.

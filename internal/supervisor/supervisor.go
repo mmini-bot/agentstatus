@@ -163,6 +163,9 @@ func (s *Supervisor) defaultRegistration(reg *Registration) {
 	if reg.HangAfter <= 0 {
 		reg.HangAfter = s.opts.HangAfter
 	}
+	if reg.ToolHangAfter <= 0 {
+		reg.ToolHangAfter = s.opts.ToolHangAfter
+	}
 	if reg.TokenFile == "" && reg.Policy == nil && s.opts.TokenFile != "" {
 		reg.TokenFile = s.opts.TokenFile
 	}
@@ -192,6 +195,7 @@ func (s *Supervisor) buildServeConfig(reg Registration, layout serve.Layout, add
 		StaleAfter:     reg.StaleAfter,
 		LostAfter:      reg.LostAfter,
 		HangAfter:      reg.HangAfter,
+		ToolHangAfter:  reg.ToolHangAfter,
 		Subscriptions:  reg.Subscriptions,
 		AdapterSocket:  layout.AdapterSocket,
 		RuntimeDir:     s.opts.RuntimeDir,
@@ -526,6 +530,7 @@ func sameEndpointConfig(a, b Registration) bool {
 		a.StaleAfter == b.StaleAfter &&
 		a.LostAfter == b.LostAfter &&
 		a.HangAfter == b.HangAfter &&
+		a.ToolHangAfter == b.ToolHangAfter &&
 		reflect.DeepEqual(a.Subscriptions, b.Subscriptions) &&
 		a.AgentPID == b.AgentPID &&
 		a.AgentStart == b.AgentStart
@@ -797,6 +802,7 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 		StaleAfter:     req.StaleAfter,
 		LostAfter:      req.LostAfter,
 		HangAfter:      req.HangAfter,
+		ToolHangAfter:  req.ToolHangAfter,
 		Subscriptions:  req.Subscriptions,
 		AgentPID:       req.AgentPID,
 		AgentStart:     req.AgentStart,

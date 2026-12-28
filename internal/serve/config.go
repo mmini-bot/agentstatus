@@ -252,12 +252,13 @@ type Config struct {
 	RequestBodyLimit     int            `json:"request_body_limit,omitempty"`
 	SuppressErrorCodes   bool           `json:"suppress_error_codes,omitempty"`
 
-	Retention  Duration `json:"retention,omitempty"`
-	StaleAfter Duration `json:"stale_after,omitempty"`
-	LostAfter  Duration `json:"lost_after,omitempty"`
-	HangAfter  Duration `json:"hang_after,omitempty"`
-	IdleAfter  Duration `json:"idle_after,omitempty"`
-	Heartbeat  Duration `json:"heartbeat_interval,omitempty"`
+	Retention     Duration `json:"retention,omitempty"`
+	StaleAfter    Duration `json:"stale_after,omitempty"`
+	LostAfter     Duration `json:"lost_after,omitempty"`
+	HangAfter     Duration `json:"hang_after,omitempty"`
+	ToolHangAfter Duration `json:"tool_hang_after,omitempty"`
+	IdleAfter     Duration `json:"idle_after,omitempty"`
+	Heartbeat     Duration `json:"heartbeat_interval,omitempty"`
 
 	AdapterSocket string `json:"adapter_socket,omitempty"`
 	RuntimeDir    string `json:"runtime_dir,omitempty"`
@@ -727,6 +728,12 @@ func (c *Config) DefaultConfig() error {
 	}
 	if c.HangAfter <= 0 {
 		c.HangAfter = Duration(10 * time.Minute)
+	}
+	if c.ToolHangAfter <= 0 {
+		c.ToolHangAfter = Duration(30 * time.Minute)
+	}
+	if c.ToolHangAfter > Duration(2*time.Hour) {
+		c.ToolHangAfter = Duration(2 * time.Hour)
 	}
 	if c.IdleAfter <= 0 {
 		c.IdleAfter = Duration(5 * time.Second)

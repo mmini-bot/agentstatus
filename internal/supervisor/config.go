@@ -29,10 +29,11 @@ type Registration struct {
 	TokenFile      string           `json:"token_file,omitempty"`
 	Policy         *serve.PolicyRef `json:"policy,omitempty"`
 
-	Retention  serve.Duration `json:"retention,omitempty"`
-	StaleAfter serve.Duration `json:"stale_after,omitempty"`
-	LostAfter  serve.Duration `json:"lost_after,omitempty"`
-	HangAfter  serve.Duration `json:"hang_after,omitempty"`
+	Retention     serve.Duration `json:"retention,omitempty"`
+	StaleAfter    serve.Duration `json:"stale_after,omitempty"`
+	LostAfter     serve.Duration `json:"lost_after,omitempty"`
+	HangAfter     serve.Duration `json:"hang_after,omitempty"`
+	ToolHangAfter serve.Duration `json:"tool_hang_after,omitempty"`
 
 	Subscriptions *serve.SubscriptionsConfig `json:"subscriptions,omitempty"`
 
@@ -103,6 +104,7 @@ type RegisterRequest struct {
 	StaleAfter     serve.Duration             `json:"stale_after,omitempty"`
 	LostAfter      serve.Duration             `json:"lost_after,omitempty"`
 	HangAfter      serve.Duration             `json:"hang_after,omitempty"`
+	ToolHangAfter  serve.Duration             `json:"tool_hang_after,omitempty"`
 	Subscriptions  *serve.SubscriptionsConfig `json:"subscriptions,omitempty"`
 }
 
@@ -177,13 +179,14 @@ type Options struct {
 	PortMin       int
 	PortMax       int
 
-	Retention   serve.Duration
-	StaleAfter  serve.Duration
-	LostAfter   serve.Duration
-	HangAfter   serve.Duration
-	TokenFile   string
-	TLSCertFile string
-	TLSKeyFile  string
+	Retention     serve.Duration
+	StaleAfter    serve.Duration
+	LostAfter     serve.Duration
+	HangAfter     serve.Duration
+	ToolHangAfter serve.Duration
+	TokenFile     string
+	TLSCertFile   string
+	TLSKeyFile    string
 
 	ServeBinary string
 	ServeArgs   []string
@@ -219,6 +222,9 @@ func defaultOptions(opts Options) Options {
 	}
 	if opts.HangAfter <= 0 {
 		opts.HangAfter = serve.Duration(10 * time.Minute)
+	}
+	if opts.ToolHangAfter <= 0 {
+		opts.ToolHangAfter = serve.Duration(30 * time.Minute)
 	}
 	if opts.BackoffBase <= 0 {
 		opts.BackoffBase = time.Second

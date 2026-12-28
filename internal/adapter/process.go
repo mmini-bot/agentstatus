@@ -1,6 +1,10 @@
 package adapter
 
-import "github.com/mmini-bot/agentstatus/internal/endpoint"
+import (
+	"syscall"
+
+	"github.com/mmini-bot/agentstatus/internal/endpoint"
+)
 
 // processSampleState is the result of one process check.
 type processSampleState int
@@ -45,4 +49,36 @@ func PIDAlive(pid int) bool {
 	}
 	s := sampleProcess(pid, "")
 	return s.state == processSampleAlive
+}
+
+// ProcessGroupAttr returns the platform process-group attributes used when
+// launching an agent child so the wrapper and sidecars share the same setup.
+func ProcessGroupAttr() *syscall.SysProcAttr {
+	return configureProcessGroup()
+}
+
+// ProcessActivity is a lightweight process sample for sidecars that track
+// child CPU and RSS activity without speaking the wrapper protocol.
+type ProcessActivity struct {
+	Alive    bool
+	Start    string
+	CPUTicks uint64
+	RSSBytes uint64
+}
+
+// SampleProcessActivity samples pid against expectedStart. It only reports
+// Alive when the process exists, is not a zombie, and matches the start-time
+// token when one is supplied.
+func SampleProcessActivity(pid int, expectedStart string) ProcessActivity {
+	s := sampleProcess(pid, expectedStart)
+	alive := s.state == processSampleAlive
+	if alive && expectedStart != "" && (s.start == "" || s.start != expectedStart) {
+		alive = false
+	}
+	return ProcessActivity{
+		Alive:    alive,
+		Start:    s.start,
+		CPUTicks: s.cpuTicks,
+		RSSBytes: s.rssBytes,
+	}
 }

@@ -73,10 +73,14 @@ Mapping used by the reference adapter (state is derived from the events):
 
 | Adapter message | Source events |
 |---|---|
-| heartbeat `busy` / `idle` | `on_session_start`, `pre_api_request`, `on_tool_start`, `subagent_start` mark busy; `transform_llm_output` / `on_stream_end` with no tool call running and a quiet period mark idle |
+| heartbeat `busy` / `idle` | `on_session_start`, `pre_api_request`, `on_tool_start`, `subagent_start` mark busy; `post_api_request` / `on_stream_end` / `post_tool_call` with no active tool, model request, stream or proposed tool and after a quiet period mark idle |
 | progress phase and step | `on_tool_start` / `post_tool_call` (phase is the tool category, step counts tool calls within the turn); `pre_api_request` counts model attempts |
 | runtime (harness version, model) | session start event metadata |
 | summary / work_items / operator | not sent by the reference adapter (no content forwarding; design 3.2) |
+
+A blocked `post_tool_call` proposal emits `tool_end` with the optional
+`blocked: true` member. It never counts as a started tool and never consumes a
+running invocation, even a parallel one with the same tool name.
 
 Privacy: the shim forwards only event names, tool names and counters. It must
 never forward prompts, messages, tool arguments or results, file paths, or

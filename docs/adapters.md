@@ -7,9 +7,6 @@ with `agentstatus adapter-check`. The reference tables in part 4 are generated
 from the endpoint field definitions and the adapter message schema, so they are
 the authoritative wire reference.
 
-The worked example for the Hermes Agent reference adapter (outline item 10)
-will be added together with that adapter.
-
 ## 1. What an adapter is
 
 An adapter is the endpoint's only source of agent state. The endpoint itself
@@ -351,9 +348,10 @@ or `busy`.
 | `unknown` | No `hello` yet, no verified PID, or the heartbeat is stale but not yet `lost`. |
 
 - **Heartbeat cadence.** With default thresholds, heartbeat gaps above 5 s
-  (`stale/3`) are not acceptable; a heartbeat older than `stale` fails closed
-  to `unknown`, and older than `lost` becomes `unresponsive`. The endpoint
-  reports `heartbeat_age_ms` at level 2 so callers can see the age.
+  (`stale/3`) are not acceptable; `adapter-check` allows 100 ms of receive-side
+  scheduling tolerance on that bound. A heartbeat older than `stale` fails
+  closed to `unknown`, and older than `lost` becomes `unresponsive`. The
+  endpoint reports `heartbeat_age_ms` at level 2 so callers can see the age.
 - **Progress and hang detection.** If the adapter declared `progress`, a
   `busy` interval with no progress field change for longer than `hang_after`
   sets `hang_suspected` and the state becomes `stalled`. The timer starts at
@@ -413,7 +411,7 @@ array of `{name, pass, detail}`):
 | `schema` | Every line decodes as JSON and every message/member matches the schema, types, value ranges and length limits. |
 | `ingestion` | The shared ingestion validator accepts the message (identity checks, redaction, exit-metadata conflicts). |
 | `declared_signals` | `hello` declares only valid signals (with `heartbeat` required), and every message uses a signal declared on that connection. |
-| `heartbeat_interval` | Heartbeats arrive soon enough for the default thresholds: at most `stale/3`, which is 5 seconds with defaults, and at least one heartbeat is sent. The gap since the last heartbeat is checked both at the end of the duration and when the adapter exits early. |
+| `heartbeat_interval` | Heartbeats arrive soon enough for the default thresholds: at most `stale/3`, which is 5 seconds with defaults, allowing 100 ms receive-side scheduling tolerance, and at least one heartbeat is sent. The gap since the last heartbeat is checked both at the end of the duration and when the adapter exits early. |
 | `coalescing` | With `--strict`, no non-volatile field is sent again faster than the endpoint's 1 s notification coalescing interval (allowing 100 ms receive-side scheduling tolerance). Volatile fields such as `runtime.rss_bytes` are excluded just as they are from notification keys. |
 | `rejection` | With one or more `--reject PATH`, answers `ok:false` with `rejected:[PATH]` and reason `injected rejection` for matching fields, checks that the adapter neither resends the rejected value nor hot-loops (three rejections for the same path within one second), and fails if any requested PATH was never exercised. |
 | `reconnect` | With `--drop-after N`, closes the socket after N messages and checks that the adapter reconnects and starts the new connection with a fresh `hello` before any other message. |
@@ -491,6 +489,245 @@ With OpenBSD/macOS `nc` the equivalent consumer is `nc -U "$SOCK"`. On Linux
 `adapter-check` socket if you launch `adapter-check` with an adapter command
 that waits on the socket (for example a small script that reads
 `AGENTSTATUS_ADAPTER_SOCKET`).
+
+## 10. Worked example: Hermes Agent sidecar and shim
+
+This walk-through matches the reference adapter in `internal/adapters/hermes`
+and its embedded Python shim in `adapters/hermes/shim`. The verified harness
+surface, licence and version facts are pinned in
+[`adapters/hermes/SURFACE.md`](../adapters/hermes/SURFACE.md): Hermes Agent
+1.0.6 (MIT, Nous Research) with plugin SDK API version `0.1.0-beta`. The
+adapter depends on the observer hooks listed there; if a future release
+renames or removes one, the shim's import-time check fails loudly and the
+sidecar degrades to the generic-wrapper fallback instead of reporting wrong
+state.
+
+The shape is the sidecar pattern from part 1:
+
+```text
+Hermes Agent process
+  plugin shim: observer hook -> one JSON event per line
+      | private Unix socket, mode 0600, AGENTSTATUS_HERMES_EVENTS
+      v
+agentstatus adapter hermes   (Go sidecar, parent of Hermes)
+  - child PID/start-time/exit tracking via the generic wrapper helpers
+  - shim event validation, state machine, rate limiting, privacy enforcement
+      | endpoint adapter socket
+      v
+agentstatus serve / supervised endpoint
+```
+
+### 10.1 Install the shim
+
+The shim uses only the Python standard library and binds only observer hooks:
+
+- `session.started`, `session.close`, `session.reset`
+- `tool.started`, `tool.finished`
+- `model.request.started`, `model.request.finished`
+- `stream.started`, `stream.ended`
+- `subagent.started`, `subagent.stopped`
+
+It never subscribes to the transform hooks (`model.output` /
+`transform_llm_output` or `pre_tool_call` decisions). It hashes session ids
+with SHA-256 to 16 hex characters, forwards only event names, tool names,
+model names, harness/shim versions and hashed session ids, caps strings at 64
+bytes, catches every exception, and sends without blocking (dropping buffered
+bytes when the socket buffer is full). Handlers always return `None`.
+
+The verified plugin layout is a directory containing `plugin.yaml` and the
+Python module `__init__.py`. Install both or print the module source:
+
+```sh
+agentstatus adapter hermes install-shim --dir /path/to/hermes-plugins/agentstatus
+# or manually:
+mkdir -p /path/to/hermes-plugins/agentstatus
+agentstatus adapter hermes print-shim > /path/to/hermes-plugins/agentstatus/__init__.py
+```
+
+`install-shim` writes `plugin.yaml` and `__init__.py` into the target
+directory, refuses to overwrite an existing file, and never edits Hermes
+configuration or other harness files. The manifest contains only identity
+metadata; it does not rely on unverified entrypoint or module fields. Place
+the plugin directory in Hermes Agent's plugin directory and enable it
+following the plugin mechanism described in `SURFACE.md`.
+
+### 10.2 Start the harness through the sidecar
+
+```sh
+agentstatus adapter hermes --agent-id agent-build \
+    --adapter-socket /abs/run/agents/agent-build/adapter.sock \
+    [--operator on-call-alice] [--tool-hang-after 30m] [--shim-wait 10s] \
+    -- hermes [args...]
+```
+
+Use `--register` instead of `--adapter-socket` to register the agent
+dynamically with the supervisor and use the returned socket, exactly as the
+generic wrapper does; the registration harness kind is `hermes-agent` and the
+capped tool-phase threshold is included. `--supervisor-socket` optionally
+overrides the default control socket path. As with `agentstatus run`, when
+neither flag is given the sidecar reads `AGENTSTATUS_ADAPTER_SOCKET` from the
+environment (used by `agentstatus adapter-check`).
+
+The sidecar is the parent of the harness. It creates a private event socket
+under a mode-0700 temporary directory, exports its path to the child as
+`AGENTSTATUS_HERMES_EVENTS`, records the child PID, start-time token and start
+time, forwards stdio, and tracks output/CPU activity for the fallback mode.
+`--tool-hang-after` defaults to 30 minutes and is capped at 2 hours; it is
+sent to the supervisor only with `--register`. With `--adapter-socket` the
+endpoint is already configured and owns its thresholds, so passing
+`--tool-hang-after` explicitly is rejected (exit 2) instead of being silently
+ignored. Configure `tool_hang_after` (and `hang_after`) on that endpoint or in
+its static supervisor registration. `--shim-wait` defaults to 10 seconds.
+
+### 10.3 Shim event schema (version 1)
+
+The shim writes one JSON object per line to `AGENTSTATUS_HERMES_EVENTS`. Every
+event carries `v` (1) and `ts` (RFC 3339 UTC):
+
+| `ev` | Extra members | Source hook |
+|---|---|---|
+| `shim_hello` | `harness_version`, `shim_version`, `mode` (`cli` or `gateway`) | plugin load |
+| `session_start` | `session` (16-hex SHA-256 prefix) | `session.started` |
+| `turn_start` | `session` | before the first LLM call of a turn |
+| `llm_start` / `llm_end` | `session`, `model` | `model.request.started` / `model.request.finished` |
+| `tool_start` / `tool_end` | `session`, `tool` (name only), `ok` on end, optional `blocked` (`true` on a blocked finish that never started) | `tool.started` / `tool.finished` |
+| `turn_end` | `session` | quiet-period completion after `model.request.finished` or `stream.ended` with no active model, stream, tool or proposed tool |
+| `session_end` | `session` | `session.close` or `session.reset` |
+
+Subagent start/stop map to `tool_start` / `tool_end` with tool name
+`subagent`; `stream.started` opens a turn if one is not open. A `tool.finished`
+call marked blocked emits `tool_end` with `blocked: true` and never consumes a
+running invocation, including a parallel invocation with the same tool name. A turn closes
+after a short quiet period following model completion, stream end or tool
+completion while no tool, model request, stream or proposed tool call is
+active; any new observer activity cancels the pending completion. The shim
+binds `tool.observe_call` only as an observer to defer completion when a tool
+is proposed, and never binds the transform hooks. Both non-streaming
+(`model.request.finished`) and streaming (`stream.ended`) turns complete, and
+chats are tracked independently per hashed session.
+
+The shim also uses nonblocking connection establishment and send, dropping
+events under backpressure (closing a connection after any partial line) so it
+never blocks the harness or replays queued events, while every accepted JSON
+line stays intact.
+
+The sidecar re-validates every line and enforces the privacy rule
+independently of the shim: unknown event names are dropped and counted,
+malformed lines are dropped and counted, known string fields are capped at 64
+bytes and validated against their permitted identifier formats, and unknown
+extra fields from a leaky or careless shim are never decoded or forwarded.
+Sessions must be 16-character lowercase hex hashes; `tool_start` and
+`tool_end` require a valid tool name and `tool_end` requires `ok`; `llm_start`
+and `llm_end` require a valid model identifier; `shim_hello` requires mode,
+harness version and shim version. Model identifiers are lowercase ASCII
+identifiers (`[a-z0-9][a-z0-9._:-]*`), versions are
+`[A-Za-z0-9][A-Za-z0-9.+-]*`, and tools are `[A-Za-z0-9][A-Za-z0-9._-]*`, all
+at most 64 bytes; anything containing prompts, paths or other free text is
+malformed and dropped before retention or transmission. The only fields the
+sidecar can send onward are tool names (sanitised), validated model names and
+harness/shim versions, progress phase, counters, child process identity and
+the configured static operator. It never forwards prompts, messages, tool
+arguments or results, file paths, session ids, summaries or work items.
+
+### 10.4 What the sidecar sends
+
+- **`hello`** once the shim connects, or after `--shim-wait` without it.
+  - Shim connected: `signals` is `["heartbeat","process","progress","runtime"]`
+    plus `"operator"` when `--operator` is set. `adapter` is `"hermes-agent"`.
+  - No shim: `["heartbeat","process","runtime"]`, degrading to generic-wrapper
+    behaviour; `operator` is not declared or sent in this mode.
+  - `agent_pid`, `agent_start` and `agent_started_at` are the child's.
+- **`heartbeat`** every 5 seconds while the child is alive, scheduled against
+  the configured interval and always given priority over runtime updates so
+  sustained model changes cannot delay it. With a
+  live shim the state is `busy` while any turn is open, otherwise `idle`;
+  without a shim the state comes from the generic wrapper output/CPU
+  heuristic. Generic-wrapper activity timestamps are included as evidence.
+- **`progress`** on phase or step changes, at most once per second.
+  `phase` is `thinking` inside a turn, `tool:<name>` while a tool runs (the
+  name is lowered and validated against `[a-z0-9_.-]{1,48}`; anything else
+  becomes the generic phase `tool`), or `idle` when no turn is open. `step`
+  is the number of tool calls completed in the current turn; `steps_total` is
+  omitted. Per-tool hang thresholds use `tool_hang_after` (default 30 m, capped
+  at 2 h), while other phases use `hang_after`.
+- **`runtime`** after `hello` and whenever the model or harness version
+  changes. `harness` is `"hermes-agent"`, `harness_version` comes from
+  `shim_hello`, and `model` comes from `llm_start`/`llm_end`.
+- **`operator`** once per endpoint connection after a shim-connected `hello`
+  when `--operator` is given; it is redacted at ingestion like any static
+  field.
+- **`summary` and `work_items`** are never sent in M5: Hermes offers no
+  non-conversational summary or structured work item source.
+
+**Gateway mode.** One Hermes gateway serves many chats behind one agent. The
+sidecar keeps a turn per hashed session: the state is `busy` if any turn is
+open, and `progress` describes the most recently started open turn with that
+turn's completed tool count. This is a documented limitation of representing
+many conversations as one agent.
+
+### 10.5 Endpoint replies, failures and lifecycle
+
+- **Rejections.** On `{"ok":false,"rejected":[...],"reason":...}` the sidecar
+  logs the field paths once per (path, reason) per minute and never logs the
+  rejected content. Schema and undeclared-signal rejections are logged at
+  error level as bugs. It does not resend the same rejected value.
+  `progress.phase` falls back to the generic phase `tool` at the next allowed
+  progress slot (respecting the 1 s limit).
+- **Endpoint disconnect or restart.** Reconnect with backoff from 1 s doubling
+  to 30 s, sending a fresh `hello` and the current folded state (runtime,
+  operator if applicable, progress) each time. Shim events are folded into
+  current state rather than queued, so memory stays bounded and the harness
+  is never blocked or signalled.
+- **Late shim.** If the shim connects after a fallback `hello` was sent, the
+  sidecar closes the endpoint connection and reconnects immediately with the
+  fuller `hello`; the endpoint shows one brief `unobserved` blip, logged at
+  info level.
+- **Shim disconnect (plugin crash).** Process-level signals continue,
+  progress stops, and after 30 seconds without a shim connection the sidecar
+  clears the event state and moves heartbeats to `idle` (logged), so a busy
+  interval cannot false-trigger `stalled`. A reconnecting shim resumes
+  reporting.
+- **Malformed or flooding events.** Invalid lines are dropped and counted;
+  more than 200 events per second are throttled by sampling while keeping the
+  latest event so state converges. Counters are available to diagnostics and
+  logged by tests.
+- **Harness exit.** Heartbeats stop, a final `runtime` with `exit_code` or
+  `signal` is sent, the endpoint socket is closed, and the sidecar exits with
+  the child's exit status or `128+signal`. The endpoint's own process check
+  marks the agent `gone`. If the sidecar dies, the harness keeps running and
+  the endpoint shows `unobserved`, then `gone` when the harness exits.
+
+### 10.6 Testing without Hermes
+
+The sidecar is covered without the real harness by:
+
+- `internal/adapters/hermes/hermessim`, which plays the shim side by replaying
+  `testdata/hermes/*.jsonl` fixtures to the event socket and plays the harness
+  child through a re-executed test helper controlled by a JSON spec;
+- simulator tests covering a CLI session, gateway with two concurrent chats,
+  long tool, tool error, harness crash mid tool, shim never connects, shim
+  connects late, shim crash, event flood, malformed lines and endpoint
+  restart mid session, asserting endpoint snapshots at each step;
+- a strict contract test through `agentstatus adapter-check --strict` with a
+  deliberately leaky fixture shim whose canaries must never reach the
+  endpoint socket or logs;
+- Python shim unit tests run with `python3 -I -m unittest` in
+  `adapters/hermes/shim` (skipped in the Go suite when `python3` is absent and
+  run in their own CI job);
+- an optional real-harness smoke test gated by the build tag `harness_hermes`
+  and requiring `hermes` on PATH.
+
+A manual strict check of the sidecar is:
+
+```sh
+agentstatus adapter hermes print-shim
+agentstatus adapter-check --strict --duration 10s -- \
+  agentstatus adapter hermes --agent-id agent-hermes \
+    --adapter-socket "$SOCK" -- hermes
+```
+
+See [`adapters/hermes/README.md`](../adapters/hermes/README.md) for the
+install, configuration and limit summary.
 
 ## 11. Compatibility
 

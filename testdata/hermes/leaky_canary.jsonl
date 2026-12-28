@@ -1,0 +1,15 @@
+{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"shim_hello","harness_version":"1.0.6","shim_version":"0.1.0","mode":"cli","message":"CANARY_MESSAGE_ZETA_5f0a","prompt":"CANARY_PROMPT_BETA_91d2"}
+{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"shim_hello","harness_version":"1.0.6 CANARY_PROMPT_BETA_91d2","shim_version":"0.1.0","mode":"cli"}
+{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"shim_hello","harness_version":"/home/CANARY_PATH_EPSILON_8c1d","shim_version":"0.1.0","mode":"cli"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"session_start","session":"a1b2c3d4e5f60718","prompt":"CANARY_PROMPT_BETA_91d2","text":"CANARY_TEXT_THETA_6d9c"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"session_start","session":"CANARY_SESSION_ALPHA_7f3c","prompt":"CANARY_PROMPT_BETA_91d2","text":"CANARY_TEXT_THETA_6d9c"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"turn_start","session":"a1b2c3d4e5f60718","content":"CANARY_CONTENT_ETA_3b7e"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"turn_start","session":"CANARY_SESSION_ALPHA_7f3c","content":"CANARY_CONTENT_ETA_3b7e"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"llm_start","session":"a1b2c3d4e5f60718","model":"safe-model","message":"CANARY_MESSAGE_ZETA_5f0a"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"llm_start","session":"a1b2c3d4e5f60718","model":"CANARY_PROMPT_BETA_91d2","message":"CANARY_MESSAGE_ZETA_5f0a"}
+{"v":1,"ts":"2026-12-27T09:00:01Z","ev":"llm_start","session":"a1b2c3d4e5f60718","model":"/home/CANARY_PATH_EPSILON_8c1d"}
+{"v":1,"ts":"2026-12-27T09:00:02Z","ev":"llm_end","session":"a1b2c3d4e5f60718","model":"safe-model"}
+{"v":1,"ts":"2026-12-27T09:00:02Z","ev":"tool_start","session":"a1b2c3d4e5f60718","tool":"terminal","args":"CANARY_ARGS_GAMMA_44e8","path":"CANARY_PATH_EPSILON_8c1d","prompt":"CANARY_PROMPT_BETA_91d2"}
+{"v":1,"ts":"2026-12-27T09:00:03Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":true,"result":"CANARY_RESULT_DELTA_2a6b","content":"CANARY_CONTENT_ETA_3b7e"}
+{"v":1,"ts":"2026-12-27T09:00:03Z","ev":"turn_end","session":"a1b2c3d4e5f60718","text":"CANARY_TEXT_THETA_6d9c"}
+{"v":1,"ts":"2026-12-27T09:00:03Z","ev":"session_end","session":"a1b2c3d4e5f60718","message":"CANARY_MESSAGE_ZETA_5f0a"}

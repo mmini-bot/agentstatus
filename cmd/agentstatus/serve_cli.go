@@ -73,6 +73,7 @@ func serveCLI(args []string) int {
 	idleAfter := fs.Duration("idle-after", adapter.DefaultIdleAfter, "generic wrapper output/CPU inactivity threshold")
 	heartbeat := fs.Duration("heartbeat-interval", adapter.DefaultHeartbeatInterval, "generic wrapper heartbeat interval")
 	hangAfter := fs.Duration("hang-after", endpoint.DefaultHangAfter, "busy period without progress before hang_suspected")
+	toolHangAfter := fs.Duration("tool-hang-after", endpoint.DefaultToolHangAfter, "hang threshold while a tool phase runs (capped at 2h)")
 	staleAfter := fs.Duration("stale-after", endpoint.DefaultStaleAfter, "heartbeat age after which availability is stale")
 	lostAfter := fs.Duration("lost-after", endpoint.DefaultLostAfter, "heartbeat age after which availability is unresponsive")
 	retention := fs.Duration("retention", 24*time.Hour, "how long the endpoint keeps answering after the agent is gone")
@@ -217,6 +218,17 @@ func serveCLI(args []string) int {
 	}
 	if visited["hang-after"] {
 		cfg.HangAfter = serve.Duration(*hangAfter)
+	}
+	if visited["tool-hang-after"] {
+		if *toolHangAfter <= 0 {
+			fmt.Fprintf(os.Stderr, "agentstatus serve: --tool-hang-after must be positive\n")
+			return 2
+		}
+		if *toolHangAfter > endpoint.MaxToolHangAfter {
+			fmt.Fprintf(os.Stderr, "agentstatus serve: --tool-hang-after capped at %s\n", endpoint.MaxToolHangAfter)
+			*toolHangAfter = endpoint.MaxToolHangAfter
+		}
+		cfg.ToolHangAfter = serve.Duration(*toolHangAfter)
 	}
 	if visited["stale-after"] {
 		cfg.StaleAfter = serve.Duration(*staleAfter)
@@ -393,6 +405,7 @@ func superviseCLI(args []string) int {
 	staleAfter := fs.Duration("stale-after", endpoint.DefaultStaleAfter, "default stale heartbeat threshold")
 	lostAfter := fs.Duration("lost-after", endpoint.DefaultLostAfter, "default lost heartbeat threshold")
 	hangAfter := fs.Duration("hang-after", endpoint.DefaultHangAfter, "default hang threshold")
+	toolHangAfter := fs.Duration("tool-hang-after", endpoint.DefaultToolHangAfter, "default tool-phase hang threshold, capped at 2h")
 	tokenFile := fs.String("token-file", "", "default static token file for registrations that do not set one")
 	tlsCert := fs.String("tls-cert", "", "default TLS certificate file for registrations that do not set one")
 	tlsKey := fs.String("tls-key", "", "default TLS private key file for registrations that do not set one")
@@ -452,6 +465,7 @@ func superviseCLI(args []string) int {
 		StaleAfter:       serve.Duration(*staleAfter),
 		LostAfter:        serve.Duration(*lostAfter),
 		HangAfter:        serve.Duration(*hangAfter),
+		ToolHangAfter:    serve.Duration(*toolHangAfter),
 		TokenFile:        *tokenFile,
 		TLSCertFile:      *tlsCert,
 		TLSKeyFile:       *tlsKey,
@@ -537,6 +551,7 @@ func registerCLI(args []string) int {
 	staleAfter := fs.Duration("stale-after", 0, "stale heartbeat threshold")
 	lostAfter := fs.Duration("lost-after", 0, "lost heartbeat threshold")
 	hangAfter := fs.Duration("hang-after", 0, "hang threshold")
+	toolHangAfter := fs.Duration("tool-hang-after", 0, "tool-phase hang threshold, capped at 2h")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stdout, "Usage: agentstatus register --agent-id <id> --pid <pid> [flags]\n\n")
 		fmt.Fprintf(os.Stdout, "Sends a dynamic registration request to a running supervisor's control\nsocket, the same request accepted directly on the socket.\n\nFlags:\n")
@@ -591,6 +606,7 @@ func registerCLI(args []string) int {
 		StaleAfter:     serve.Duration(*staleAfter),
 		LostAfter:      serve.Duration(*lostAfter),
 		HangAfter:      serve.Duration(*hangAfter),
+		ToolHangAfter:  serve.Duration(*toolHangAfter),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentstatus register: %v\n", err)

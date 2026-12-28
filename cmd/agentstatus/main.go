@@ -54,6 +54,8 @@ func realMain(args []string) int {
 		return rosterCLI(args[1:])
 	case "adapter-check":
 		return adapterCheckCLI(args[1:])
+	case "adapter":
+		return adapterCLI(args[1:])
 	case "help", "-h", "--help":
 		printTopUsage(os.Stdout)
 		return 0
@@ -73,14 +75,17 @@ func printTopUsage(w *os.File) {
   agentstatus token new [flags]
   agentstatus roster <command> [flags]
   agentstatus adapter-check [flags] -- <adapter command> [args...]
+  agentstatus adapter hermes [flags] -- <hermes command> [args...]
+  agentstatus adapter hermes print-shim
+  agentstatus adapter hermes install-shim --dir DIR
 
 M2 provides the local wrapper, a standalone per-agent endpoint (serve), the
 per-host supervisor (supervise), dynamic registration (register), and the
 adapter socket protocol. M4 adds the roster policy backend and roster helper
 commands (keygen, init, node/agent/holder/cred/key commands, sign, verify,
 list, export-anchor, vectors). M5 adds resource subscriptions, the public
-roster/rosterauth packages, fleetview, adapter-check, and the adapter guide
-in docs/adapters.md.
+roster/rosterauth packages, fleetview, adapter-check, the adapter guide in
+docs/adapters.md, and the Hermes Agent reference adapter sidecar and shim.
 `)
 }
 
