@@ -1,0 +1,3 @@
+# Recorded good-corpus acceptance baseline. Update only when adding entries.
+accepted=18
+total=18

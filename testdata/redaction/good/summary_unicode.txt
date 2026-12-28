@@ -1,0 +1,1 @@
+Checking Unicode handling in summaries; the parser accepts UTF-8 text and reports clear validation errors.

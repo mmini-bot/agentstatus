@@ -134,19 +134,41 @@ func (s *Store) AdapterConnected() bool {
 // time at. The last-progress timestamp advances only when a progress field
 // actually changes.
 func (s *Store) SetProgressFromAdapter(p Progress, at time.Time) {
+	_ = s.SetProgressFromAdapterChecked(p, at)
+}
+
+// SetProgressFromAdapterChecked applies an adapter progress message, rejects
+// a secret-bearing phase field while still applying the numeric progress
+// fields, and returns the rejected field paths (empty when accepted).
+func (s *Store) SetProgressFromAdapterChecked(p Progress, at time.Time) []string {
+	phaseRejected := p.Phase != "" && s.red.Reject(p.Phase)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gone {
-		return
+		return nil
 	}
 	if at.IsZero() {
 		at = s.now()
 	}
 	changed := false
 	progressChanged := false
-	if s.progress.Phase != p.Phase {
+	if phaseRejected {
+		p.Phase = ""
+		if s.progress.Phase != "" {
+			s.progress.Phase = ""
+			progressChanged = true
+			changed = true
+		}
+		if s.markWithheldLocked("progress.phase") {
+			changed = true
+		}
+	} else if s.progress.Phase != p.Phase {
 		s.progress.Phase = p.Phase
 		progressChanged = true
+		changed = true
+	}
+	if !phaseRejected && p.Phase != "" && s.clearWithheldLocked("progress.phase") {
+		changed = true
 	}
 	if !equalInt64Ptr(s.progress.Step, p.Step) {
 		s.progress.Step = cloneInt64Ptr(p.Step)
@@ -169,6 +191,10 @@ func (s *Store) SetProgressFromAdapter(p Progress, at time.Time) {
 	if changed {
 		s.version++
 	}
+	if phaseRejected {
+		return []string{"progress.phase"}
+	}
+	return nil
 }
 
 // Gone reports whether the agent has been marked gone and the time it was

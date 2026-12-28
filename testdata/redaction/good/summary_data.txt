@@ -1,0 +1,1 @@
+Analysing customer feedback about search latency in the invoice archive for the last 30 days.

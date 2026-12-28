@@ -5,17 +5,18 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M2 supervisor and adapter protocol implemented.** The design is in
-[`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md). Redaction, the
-sensitive block, roster backends, subscriptions and TLS are later milestones.
+Status: **M3 redaction and holder level implemented.** The design is in
+[`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md). Roster backends,
+subscriptions and TLS are later milestones.
 
 ## Shape of the design
 
 - Every agent gets its own endpoint process, which is an MCP server.
   There is no central registry and no default aggregation.
 - Access is decided by permission level, not by network segment. Five levels
-  run from `none` (server info only) to `holder` (sensitive block). M2 grants
-  levels 0 through 3 (`runtime`); level 4 is not granted until M3.
+  run from `none` (server info only) to `holder` (sensitive block). M3 grants
+  levels 0 through 4; level 4 requires an explicitly named holder, never a
+  default.
 - Adapters report status over a local Unix socket using a line-delimited JSON
   protocol. A generic wrapper (`agentstatus run -- <command>`) works with any
   harness that has no adapter.
@@ -51,6 +52,14 @@ JSON entry (which stores only its SHA-256 hash) goes to stdout:
 ./bin/agentstatus token new --name local-dev --level 3 --agent agent-demo > token.json
 ```
 
+For a named holder token (used with `agentstatus serve` or the adapter
+protocol), add `--level 4` and list the agent IDs in `--holder-for`:
+
+```sh
+./bin/agentstatus token new --name local-holder --level 4 \
+  --agent agent-demo --holder-for agent-demo > holder.json
+```
+
 Run a command with an embedded endpoint and point an MCP client at the printed
 Streamable HTTP URL:
 
@@ -64,8 +73,11 @@ Configure any MCP Streamable HTTP client with that URL and the header
 `status://self` and the tools `get_status` and `whoami`. HTTP is stateless: every
 request re-authenticates and re-authorizes, so token changes apply immediately
 within an open client session. The permission level decides what is returned:
-level 2 exposes progress, and level 3 adds the `runtime` block. Without a token
-file every HTTP caller gets level 0 (server information only). For a stdio
+level 2 exposes progress, level 3 adds the `runtime` block, and level 4
+(`holder`) adds the `sensitive` block when the token explicitly names the
+agent in `holder_for`. Without a token file every HTTP caller gets level 0
+(server information only); the embedded M1 wrapper keeps its level-0..2
+ceiling. For a stdio
 client that starts the wrapper itself:
 
 ```sh
@@ -176,7 +188,9 @@ busy with no progress change longer than `hang_after` (default 10 minutes) sets
 `hang_suspected` and reports `stalled`; the generic wrapper keeps its M1
 output/CPU inactivity signal. The runtime block reports `harness`,
 `harness_version`, `model`, `host`, `pid`, `started_at`, `rss_bytes`, and
-`exit_code`/`signal` when known. Level 4 is still not granted in M2.
+`exit_code`/`signal` when known. Level 4 is granted by `serve` only to a
+policy decision with `Holder == true`; a backend that returns level 4 without
+that flag is capped at level 3 and the endpoint logs a warning.
 
 A stdio client attaches read-only to a running endpoint's state:
 
@@ -186,10 +200,11 @@ A stdio client attaches read-only to a running endpoint's state:
 
 The endpoint persists its last non-sensitive snapshot to the runtime directory
 (owner-only, at most every 5 seconds) and reloads it on start, so a restarted
-endpoint does not lose progress or runtime information. Sensitive data does not
-exist in M2 and is never written to disk. Once the agent is gone and the
-registration's retention period (default 24 hours) has passed, the endpoint
-exits; while it runs it keeps answering with the frozen `gone` snapshot.
+endpoint does not lose progress or runtime information. Sensitive data is
+kept in memory only and is never written to disk or logged. Once the agent is
+gone and the registration's retention period (default 24 hours) has passed,
+the endpoint exits; while it runs it keeps answering with the frozen `gone`
+snapshot.
 
 ### Supervisor behaviour
 
@@ -234,8 +249,11 @@ Rules:
 - Each message gets a reply line: `{"ok":true}` or
   `{"ok":false,"rejected":["field.path"],"reason":"..."}`. For example an
   oversized summary is rejected with `rejected:["sensitive.conversation_summary"]`
-  and a reason. In M2 summary, work item and operator messages are validated and
-  discarded because the sensitive block and redaction arrive in M3.
+  and a reason; a secret-bearing field is rejected with
+  `rejected:["sensitive.conversation_summary"]`, `reason:"redaction"`.
+- `summary`, `work_items` and `operator` are validated, redacted at ingestion,
+  and stored in the in-memory level-4 `sensitive` block
+  (`conversation_summary`, `work_items`, `operator`).
 - The endpoint records the adapter's own PID from the kernel peer credentials
   separately from the `agent_pid` announced in `hello`, so adapter death
   (`unobserved` while the agent lives) and agent death (`gone`) stay distinct.
@@ -281,6 +299,63 @@ files.
 The index file is for local tooling only and is never served on the network.
 The control socket and adapter/status sockets check the peer user id and reject
 other users.
+
+## Redaction and the holder level (M3)
+
+Every free-text adapter field (summary, work items, operator, progress phase,
+and runtime text fields) runs through the redaction detector set at ingestion:
+
+- private key headers;
+- common API key and token formats, JWT-shaped strings, and
+  credential-bearing URLs (`scheme://user:pass@`);
+- high-entropy runs above a configurable threshold;
+- long base64 and hex blobs;
+- email addresses outside a configurable domain allowlist (the default list is
+  empty, so all email addresses are rejected);
+- configurable operator-supplied RE2 regular expressions.
+
+Detectors scan normalized text: Unicode NFKC, removal of zero-width and
+formatting characters, collapsed whitespace, percent decoding, and one level
+of base64 decoding of candidate runs. All regular expressions use Go's linear
+time `regexp` engine. The rules are reject-don't-mask: if any detector matches,
+the whole field is rejected, is not stored, and is never partially masked. The
+adapter receives `{"ok":false,"rejected":["field.path"],"reason":"redaction"}`
+and the snapshot's `withheld` array lists the field path only, never content.
+
+The `sensitive` block is assigned to level 4 (`holder`) by the field-level
+table. Levels 0 through 3 never return it. Level 4 requires a policy decision
+with `Holder == true`; static-token entries become holders only when the
+requesting agent ID exactly matches an entry in `holder_for`. A token is never
+a holder by default, wildcards do not act as holders, and expired or revoked
+entries remain refused. A backend that returns level 4 without the holder flag
+is capped at level 3 and logs a warning.
+
+When the agent is observed gone, the sensitive block is dropped from memory
+immediately. A holder then receives `"withheld":["sensitive"]` with
+`"withheld_reason":"agent_gone"`, and the sensitive block is never served
+afterwards. Sensitive fields are never persisted to `state.json` and never
+written to logs.
+
+Redaction settings can be supplied in the `serve` JSON config under
+`redaction` (`high_entropy_threshold`, `high_entropy_min_length`,
+`long_base64_min_length`, `long_hex_min_length`, `email_allowlist`,
+`operator_patterns`) or through the `serve` flags `--redact-pattern`,
+`--email-allowlist`, `--entropy-threshold`, `--entropy-min-length`,
+`--base64-min-length` and `--hex-min-length`.
+
+### Redaction corpus and CI
+
+`testdata/redaction/bad/` contains synthetic secrets in every supported format
+and variants split across lines, URL-encoded, base64-wrapped, zero-width
+padded, and mixed case. Every entry must be rejected. `testdata/redaction/good/`
+contains realistic summaries that must be accepted, with
+`testdata/redaction/good/baseline.txt` recording the accepted baseline; a drop
+fails the test. The corpus contains no real secrets.
+
+CI (`.github/workflows/ci.yml`) runs on `ubuntu-latest` with Go 1.26.x:
+`gofmt -l .` must be empty, then `go vet ./...`,
+`CGO_ENABLED=0 go build ./...` and `go test ./...` with `-mod=vendor` and the
+offline toolchain/vendor environment.
 
 ## Init system files
 

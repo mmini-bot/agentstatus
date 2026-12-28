@@ -1,0 +1,1 @@
+Reviewing the adapter protocol changes with Alice and Bob; two comments remain about error handling.

@@ -1,8 +1,11 @@
 package endpoint
 
 import (
+	"sort"
 	"sync"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/redact"
 )
 
 // Default thresholds from DESIGN-v2 section 7.
@@ -379,7 +382,24 @@ type Config struct {
 	// (unresponsive, unobserved, declared progress hang detection). The M1
 	// embedded wrapper leaves it false to keep its fail-closed behaviour.
 	AdapterTracking bool
+	// Redactor is the ingestion-time secret detector set. Nil selects the
+	// default detector configuration.
+	Redactor *redact.Redactor
 }
+
+// IngestResult reports the outcome of ingesting a sensitive adapter field.
+type IngestResult int
+
+const (
+	// IngestAccepted means the field was accepted and stored in memory.
+	IngestAccepted IngestResult = iota
+	// IngestRedactionRejected means a detector matched and the whole field
+	// was rejected and recorded in withheld.
+	IngestRedactionRejected
+	// IngestGone means the agent is already gone, so sensitive data is
+	// dropped instead of stored.
+	IngestGone
+)
 
 // Heartbeat is a heartbeat message from the wrapper to the endpoint.
 type Heartbeat struct {
@@ -396,6 +416,7 @@ type Heartbeat struct {
 type Store struct {
 	cfg Config
 	now func() time.Time
+	red *redact.Redactor
 
 	mu sync.Mutex
 
@@ -424,6 +445,10 @@ type Store struct {
 	busySince        time.Time
 	lastProgressAt   time.Time
 
+	sensitive      *Sensitive
+	withheld       map[string]struct{}
+	withheldReason string
+
 	avail   Availability
 	version uint64
 }
@@ -442,9 +467,15 @@ func NewStore(cfg Config) *Store {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	red := cfg.Redactor
+	if red == nil {
+		red = redact.Default()
+	}
 	return &Store{
-		cfg: cfg,
-		now: cfg.Now,
+		cfg:      cfg,
+		now:      cfg.Now,
+		red:      red,
+		withheld: make(map[string]struct{}),
 		avail: Availability{
 			Effective: StateUnknown,
 			Since:     FormatTime(cfg.Now()),
@@ -526,6 +557,9 @@ func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 	if s.gone {
 		return
 	}
+	if startTime != "" && !s.validStartToken(startTime) {
+		startTime = ""
+	}
 	if startedAt.IsZero() {
 		startedAt = s.now()
 	}
@@ -605,6 +639,42 @@ func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 	}
 }
 
+// ValidStartToken reports whether token is a plausible, non-secret process
+// start-time token. Linux emits a numeric jiffies token and Darwin emits ps
+// lstart text, so whitespace and a few punctuation characters are allowed, but
+// control characters, URL/email delimiters, and detector matches are rejected.
+func (s *Store) ValidStartToken(token string) bool {
+	return s.validStartToken(token)
+}
+
+// RedactionReject reports whether text matches the active secret detector
+// policy. It lets adapter ingress distinguish redaction from other validation
+// failures without exposing detector internals.
+func (s *Store) RedactionReject(text string) bool {
+	return s.red.Reject(text)
+}
+
+func (s *Store) validStartToken(token string) bool {
+	if token == "" || len(token) > redactMaxStartToken {
+		return false
+	}
+	if token[0] == ' ' || token[len(token)-1] == ' ' {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == ' ' || c == '-' || c == '_' || c == ':' || c == '.' || c == '+':
+		default:
+			return false
+		}
+	}
+	return !s.red.Reject(token)
+}
+
+const redactMaxStartToken = 128
+
 // SetRuntimeInfo updates the static runtime fields. Zero fields are ignored.
 // The verified process identity (PID and start time) is authoritative and is
 // never overwritten by runtime messages; conflicting values are ignored here
@@ -664,22 +734,31 @@ func (s *Store) applyRuntimeInfoLocked(rt Runtime) {
 		}
 		return
 	}
-	if rt.Harness != "" && s.runtime.Harness != rt.Harness {
-		s.runtime.Harness = rt.Harness
-		changed = true
+	applyText := func(path, incoming string, dst *string) {
+		if incoming == "" {
+			return
+		}
+		if s.red.Reject(incoming) {
+			if s.clearRuntimeFieldLocked(path) {
+				changed = true
+			}
+			if s.markWithheldLocked(path) {
+				changed = true
+			}
+			return
+		}
+		if *dst != incoming {
+			*dst = incoming
+			changed = true
+		}
+		if s.clearWithheldLocked(path) {
+			changed = true
+		}
 	}
-	if rt.HarnessVersion != "" && s.runtime.HarnessVersion != rt.HarnessVersion {
-		s.runtime.HarnessVersion = rt.HarnessVersion
-		changed = true
-	}
-	if rt.Model != "" && s.runtime.Model != rt.Model {
-		s.runtime.Model = rt.Model
-		changed = true
-	}
-	if rt.Host != "" && s.runtime.Host != rt.Host {
-		s.runtime.Host = rt.Host
-		changed = true
-	}
+	applyText("runtime.harness", rt.Harness, &s.runtime.Harness)
+	applyText("runtime.harness_version", rt.HarnessVersion, &s.runtime.HarnessVersion)
+	applyText("runtime.model", rt.Model, &s.runtime.Model)
+	applyText("runtime.host", rt.Host, &s.runtime.Host)
 	identityStarted := FormatTime(s.startedAt)
 	if rt.PID != 0 && s.pid > 0 && rt.PID == s.pid && s.runtime.PID != rt.PID {
 		s.runtime.PID = rt.PID
@@ -701,14 +780,27 @@ func (s *Store) applyRuntimeInfoLocked(rt Runtime) {
 
 // SetProgress updates the progress block.
 func (s *Store) SetProgress(p Progress) {
+	phaseRejected := p.Phase != "" && s.red.Reject(p.Phase)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gone {
 		return
 	}
 	changed := false
-	if s.progress.Phase != p.Phase {
+	if phaseRejected {
+		p.Phase = ""
+		if s.progress.Phase != "" {
+			s.progress.Phase = ""
+			changed = true
+		}
+		if s.markWithheldLocked("progress.phase") {
+			changed = true
+		}
+	} else if s.progress.Phase != p.Phase {
 		s.progress.Phase = p.Phase
+		changed = true
+	}
+	if !phaseRejected && p.Phase != "" && s.clearWithheldLocked("progress.phase") {
 		changed = true
 	}
 	if !equalInt64Ptr(s.progress.Step, p.Step) {
@@ -741,6 +833,337 @@ func cloneInt64Ptr(p *int64) *int64 {
 	}
 	v := *p
 	return &v
+}
+
+func cloneSensitive(in *Sensitive) *Sensitive {
+	if in == nil {
+		return nil
+	}
+	out := &Sensitive{
+		ConversationSummary: in.ConversationSummary,
+		Operator:            in.Operator,
+	}
+	if len(in.WorkItems) > 0 {
+		out.WorkItems = append([]string(nil), in.WorkItems...)
+	}
+	return out
+}
+
+func (s *Store) normalizeSensitiveLocked() bool {
+	if s.sensitive == nil {
+		return false
+	}
+	if s.sensitive.ConversationSummary == "" && len(s.sensitive.WorkItems) == 0 && s.sensitive.Operator == "" {
+		s.sensitive = nil
+		return true
+	}
+	return false
+}
+
+func (s *Store) markWithheldLocked(path string) bool {
+	if s.withheld == nil {
+		s.withheld = make(map[string]struct{})
+	}
+	if _, exists := s.withheld[path]; exists {
+		return false
+	}
+	s.withheld[path] = struct{}{}
+	return true
+}
+
+func (s *Store) clearWithheldLocked(path string) bool {
+	if s.withheld == nil {
+		return false
+	}
+	if _, exists := s.withheld[path]; !exists {
+		return false
+	}
+	delete(s.withheld, path)
+	return true
+}
+
+func (s *Store) withheldListLocked() []string {
+	if len(s.withheld) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(s.withheld))
+	for path := range s.withheld {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SetConversationSummary redacts and stores the conversation summary field.
+// A detector match rejects the whole field, clears any previous value, and
+// records sensitive.conversation_summary in withheld.
+func (s *Store) SetConversationSummary(text string) IngestResult {
+	rejected := text != "" && s.red.Reject(text)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return IngestGone
+	}
+	const path = "sensitive.conversation_summary"
+	changed := false
+	if rejected {
+		if s.sensitive != nil && s.sensitive.ConversationSummary != "" {
+			s.sensitive.ConversationSummary = ""
+			changed = true
+		}
+		if s.markWithheldLocked(path) {
+			changed = true
+		}
+		if s.normalizeSensitiveLocked() {
+			changed = true
+		}
+		if changed {
+			s.version++
+		}
+		return IngestRedactionRejected
+	}
+	if s.clearWithheldLocked(path) {
+		changed = true
+	}
+	if text == "" {
+		if s.sensitive != nil && s.sensitive.ConversationSummary != "" {
+			s.sensitive.ConversationSummary = ""
+			changed = true
+		}
+		if s.normalizeSensitiveLocked() {
+			changed = true
+		}
+		if changed {
+			s.version++
+		}
+		return IngestAccepted
+	}
+	if s.sensitive == nil {
+		s.sensitive = &Sensitive{}
+		changed = true
+	}
+	if s.sensitive.ConversationSummary != text {
+		s.sensitive.ConversationSummary = text
+		changed = true
+	}
+	if changed {
+		s.version++
+	}
+	return IngestAccepted
+}
+
+// SetWorkItems redacts and stores the work-items field. If any item is
+// rejected, the whole list is rejected and the previous list is cleared.
+func (s *Store) SetWorkItems(items []string) IngestResult {
+	rejected := false
+	for _, item := range items {
+		if item != "" && s.red.Reject(item) {
+			rejected = true
+			break
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return IngestGone
+	}
+	const path = "sensitive.work_items"
+	changed := false
+	if rejected {
+		if s.sensitive != nil && len(s.sensitive.WorkItems) > 0 {
+			s.sensitive.WorkItems = nil
+			changed = true
+		}
+		if s.markWithheldLocked(path) {
+			changed = true
+		}
+		if s.normalizeSensitiveLocked() {
+			changed = true
+		}
+		if changed {
+			s.version++
+		}
+		return IngestRedactionRejected
+	}
+	if s.clearWithheldLocked(path) {
+		changed = true
+	}
+	if len(items) == 0 {
+		if s.sensitive != nil && len(s.sensitive.WorkItems) > 0 {
+			s.sensitive.WorkItems = nil
+			changed = true
+		}
+		if s.normalizeSensitiveLocked() {
+			changed = true
+		}
+		if changed {
+			s.version++
+		}
+		return IngestAccepted
+	}
+	if s.sensitive == nil {
+		s.sensitive = &Sensitive{}
+		changed = true
+	}
+	cloned := append([]string(nil), items...)
+	if !equalStrings(s.sensitive.WorkItems, cloned) {
+		s.sensitive.WorkItems = cloned
+		changed = true
+	}
+	if changed {
+		s.version++
+	}
+	return IngestAccepted
+}
+
+// SetOperator redacts and stores the operator field.
+func (s *Store) SetOperator(name string) IngestResult {
+	rejected := name != "" && s.red.Reject(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return IngestGone
+	}
+	const path = "sensitive.operator"
+	changed := false
+	if rejected {
+		if s.sensitive != nil && s.sensitive.Operator != "" {
+			s.sensitive.Operator = ""
+			changed = true
+		}
+		if s.markWithheldLocked(path) {
+			changed = true
+		}
+		if s.normalizeSensitiveLocked() {
+			changed = true
+		}
+		if changed {
+			s.version++
+		}
+		return IngestRedactionRejected
+	}
+	if s.clearWithheldLocked(path) {
+		changed = true
+	}
+	if name == "" {
+		if s.sensitive != nil && s.sensitive.Operator != "" {
+			s.sensitive.Operator = ""
+			changed = true
+		}
+		if s.normalizeSensitiveLocked() {
+			changed = true
+		}
+		if changed {
+			s.version++
+		}
+		return IngestAccepted
+	}
+	if s.sensitive == nil {
+		s.sensitive = &Sensitive{}
+		changed = true
+	}
+	if s.sensitive.Operator != name {
+		s.sensitive.Operator = name
+		changed = true
+	}
+	if changed {
+		s.version++
+	}
+	return IngestAccepted
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// RedactRuntimeForIngestion applies the detector set to the free-text runtime
+// fields, clears rejected fields, records their paths in withheld, and
+// returns the cleaned runtime block plus the rejected paths.
+func (s *Store) RedactRuntimeForIngestion(rt Runtime) (Runtime, []string) {
+	checks := []struct {
+		path string
+		val  *string
+	}{
+		{"runtime.harness", &rt.Harness},
+		{"runtime.harness_version", &rt.HarnessVersion},
+		{"runtime.model", &rt.Model},
+		{"runtime.host", &rt.Host},
+		{"runtime.started_at", &rt.StartedAt},
+	}
+	rejected := make(map[string]bool)
+	present := make(map[string]bool)
+	var rejectedPaths []string
+	for _, c := range checks {
+		if *c.val == "" {
+			continue
+		}
+		present[c.path] = true
+		if s.red.Reject(*c.val) {
+			rejected[c.path] = true
+			rejectedPaths = append(rejectedPaths, c.path)
+			*c.val = ""
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, c := range checks {
+		if rejected[c.path] {
+			if s.clearRuntimeFieldLocked(c.path) {
+				changed = true
+			}
+			if s.markWithheldLocked(c.path) {
+				changed = true
+			}
+		} else if present[c.path] && !s.gone {
+			if s.clearWithheldLocked(c.path) {
+				changed = true
+			}
+		}
+	}
+	if changed {
+		s.version++
+	}
+	return rt, rejectedPaths
+}
+
+func (s *Store) clearRuntimeFieldLocked(path string) bool {
+	switch path {
+	case "runtime.harness":
+		if s.runtime.Harness != "" {
+			s.runtime.Harness = ""
+			return true
+		}
+	case "runtime.harness_version":
+		if s.runtime.HarnessVersion != "" {
+			s.runtime.HarnessVersion = ""
+			return true
+		}
+	case "runtime.model":
+		if s.runtime.Model != "" {
+			s.runtime.Model = ""
+			return true
+		}
+	case "runtime.host":
+		if s.runtime.Host != "" {
+			s.runtime.Host = ""
+			return true
+		}
+	case "runtime.started_at":
+		if s.runtime.StartedAt != "" {
+			s.runtime.StartedAt = ""
+			return true
+		}
+	}
+	return false
 }
 
 // Heartbeat applies a heartbeat message from the wrapper.
@@ -880,6 +1303,11 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 		s.gone = true
 		s.goneAt = at
 		s.process = ProcessObservationGone
+		// Sensitive data is memory-only and is dropped at the moment the
+		// agent is observed gone. Holders see only the withheld path.
+		s.sensitive = nil
+		s.withheld = map[string]struct{}{"sensitive": {}}
+		s.withheldReason = "agent_gone"
 		s.avail.Effective = StateGone
 		s.avail.Since = FormatTime(at)
 		s.avail.Process = ProcessGone
@@ -996,9 +1424,10 @@ func (s *Store) snapshotLocked(now time.Time) Snapshot {
 			Process:        ev.Process,
 			HangSuspected:  ev.HangSuspected,
 		},
-		Progress:  progress,
-		Runtime:   rt,
-		Sensitive: nil,
-		Withheld:  []string{},
+		Progress:       progress,
+		Runtime:        rt,
+		Sensitive:      cloneSensitive(s.sensitive),
+		Withheld:       s.withheldListLocked(),
+		WithheldReason: s.withheldReason,
 	}
 }

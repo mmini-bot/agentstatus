@@ -1,0 +1,1 @@
+Waiting on CI for PR #482; the integration test for snapshot persistence needs one retry.

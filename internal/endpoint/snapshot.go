@@ -68,7 +68,8 @@ type Runtime struct {
 	Signal         *int   `json:"signal,omitempty"`
 }
 
-// Sensitive is the level-4 block. It is out of scope for M1 and is always nil.
+// Sensitive is the level-4 holder-only block. It is kept in memory only and
+// dropped as soon as the agent is observed gone.
 type Sensitive struct {
 	ConversationSummary string   `json:"conversation_summary,omitempty"`
 	WorkItems           []string `json:"work_items,omitempty"`
@@ -78,14 +79,15 @@ type Sensitive struct {
 // Snapshot is the full status snapshot stored by the endpoint. Level is filled
 // in by filtering; the stored snapshot leaves it empty.
 type Snapshot struct {
-	Schema       int          `json:"schema"`
-	AgentID      string       `json:"agent_id"`
-	Level        string       `json:"level"`
-	Availability Availability `json:"availability"`
-	Progress     Progress     `json:"progress"`
-	Runtime      Runtime      `json:"runtime"`
-	Sensitive    *Sensitive   `json:"sensitive,omitempty"`
-	Withheld     []string     `json:"withheld"`
+	Schema         int          `json:"schema"`
+	AgentID        string       `json:"agent_id"`
+	Level          string       `json:"level"`
+	Availability   Availability `json:"availability"`
+	Progress       Progress     `json:"progress"`
+	Runtime        Runtime      `json:"runtime"`
+	Sensitive      *Sensitive   `json:"sensitive,omitempty"`
+	Withheld       []string     `json:"withheld"`
+	WithheldReason string       `json:"withheld_reason,omitempty"`
 }
 
 // FormatTime formats a timestamp in UTC RFC3339 seconds. Zero is empty.
@@ -128,6 +130,9 @@ func filterMap(m map[string]any, prefix string, level policy.Level) map[string]a
 }
 
 // Filter returns the snapshot projected to the caller's permission level.
+// Levels 0 through 3 never include the sensitive block. Fields listed in
+// withheld are removed from the output, and withheld entries whose schema
+// field is above the caller's level are hidden.
 func (s Snapshot) Filter(level policy.Level) map[string]any {
 	raw, err := json.Marshal(s)
 	if err != nil {
@@ -140,10 +145,27 @@ func (s Snapshot) Filter(level policy.Level) map[string]any {
 		return map[string]any{"schema": SchemaVersion, "level": level.String(), "withheld": []any{}}
 	}
 	m["level"] = level.String()
-	if m["withheld"] == nil {
-		m["withheld"] = []any{}
+	for _, path := range s.Withheld {
+		deleteAtPath(m, path)
 	}
-	return filterMap(m, "", level)
+	out := filterMap(m, "", level)
+	visible := make([]any, 0, len(s.Withheld))
+	for _, path := range s.Withheld {
+		fl, ok := fieldLevels[path]
+		if !ok {
+			fl = policy.LevelHolder
+		}
+		if level >= fl {
+			visible = append(visible, path)
+		}
+	}
+	if level >= policy.LevelPresence {
+		out["withheld"] = visible
+	}
+	if sm, ok := out["sensitive"].(map[string]any); ok && len(sm) == 0 {
+		delete(out, "sensitive")
+	}
+	return out
 }
 
 // MarshalFiltered returns the filtered snapshot as JSON.
@@ -158,7 +180,7 @@ func NarrowFiltered(filtered map[string]any, fields []string) map[string]any {
 		return filtered
 	}
 	out := make(map[string]any)
-	for _, meta := range []string{"schema", "level", "withheld"} {
+	for _, meta := range []string{"schema", "level", "withheld", "withheld_reason"} {
 		if v, ok := filtered[meta]; ok {
 			out[meta] = v
 		}
@@ -188,6 +210,22 @@ func (s Snapshot) MarshalFilteredFields(level policy.Level, fields []string) ([]
 		filtered = NarrowFiltered(filtered, fields)
 	}
 	return json.Marshal(filtered)
+}
+
+func deleteAtPath(m map[string]any, path string) {
+	parts := strings.Split(path, ".")
+	cur := m
+	for i, p := range parts {
+		if i == len(parts)-1 {
+			delete(cur, p)
+			return
+		}
+		next, ok := cur[p].(map[string]any)
+		if !ok {
+			return
+		}
+		cur = next
+	}
 }
 
 func lookupPath(m map[string]any, path string) (any, bool) {

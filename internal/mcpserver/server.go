@@ -48,9 +48,9 @@ type Config struct {
 	Policy     policy.PolicyProvider // nil means HTTP callers get level 0
 	Logger     *slog.Logger
 	StdioLevel policy.Level
-	// MaxLevel is the highest level granted in this milestone. Zero selects
-	// LevelProgress (2), the M1 maximum. The field table still supports all
-	// five levels.
+	// MaxLevel is the highest level granted by this service. Zero selects
+	// LevelHolder (4); the embedded M1 wrapper sets it to LevelProgress (2)
+	// explicitly to keep its original ceiling.
 	MaxLevel policy.Level
 }
 
@@ -98,7 +98,7 @@ func New(cfg Config) (*Service, error) {
 	}
 	maxLevel := cfg.MaxLevel
 	if maxLevel == 0 {
-		maxLevel = policy.LevelProgress
+		maxLevel = policy.LevelHolder
 	}
 	if !maxLevel.Valid() {
 		return nil, fmt.Errorf("mcpserver: invalid max level %d", int(maxLevel))
@@ -169,8 +169,14 @@ func (s *Service) ServeStdio(ctx context.Context) error {
 	if level > s.maxLevel {
 		level = s.maxLevel
 	}
+	principal := policy.Principal{ID: "stdio"}
+	if level == policy.LevelHolder && !principal.Holder {
+		level = policy.LevelRuntime
+		s.logger.Warn("policy: level 4 without holder flag capped at level 3",
+			"principal", principal.ID)
+	}
 	info := authInfo{
-		principal: policy.Principal{ID: "stdio"},
+		principal: principal,
 		level:     level,
 	}
 	ctx = withAuthInfo(ctx, info)
@@ -342,6 +348,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:     r.URL.Path,
 			Headers:  r.Header.Clone(),
 			BodyHash: bodyHash,
+			// The HTTP listener serves one configured agent, so the token
+			// audience is that agent ID. An M4 roster backend must preserve
+			// this per-agent audience construction and continue to enforce
+			// holder authorization centrally below rather than per handler.
 			Audience: s.cfg.AgentID,
 		}
 		p, err := s.cfg.Policy.Authenticate(r.Context(), req)

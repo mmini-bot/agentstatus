@@ -368,6 +368,7 @@ func runCLI(args []string) int {
 		Policy:     provider,
 		Logger:     logger,
 		StdioLevel: policy.Level(opts.stdioLevel),
+		MaxLevel:   policy.LevelProgress,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "agentstatus run: %v\n", err)

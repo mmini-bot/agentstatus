@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/redact"
 )
 
 // Duration is a JSON-friendly time.Duration that accepts either a Go duration
@@ -136,6 +138,42 @@ type Config struct {
 
 	// StdioOnly is set by the CLI when serving MCP over stdio without HTTP.
 	StdioOnly bool `json:"-"`
+
+	// Redaction optionally overrides the default redaction detector settings.
+	Redaction *RedactionConfig `json:"redaction,omitempty"`
+}
+
+// RedactionConfig is the JSON-configurable subset of redaction settings.
+// Zero values select the defaults.
+type RedactionConfig struct {
+	HighEntropyThreshold float64  `json:"high_entropy_threshold,omitempty"`
+	HighEntropyMinLength int      `json:"high_entropy_min_length,omitempty"`
+	LongBase64MinLength  int      `json:"long_base64_min_length,omitempty"`
+	LongHexMinLength     int      `json:"long_hex_min_length,omitempty"`
+	EmailAllowlist       []string `json:"email_allowlist,omitempty"`
+	OperatorPatterns     []string `json:"operator_patterns,omitempty"`
+}
+
+// Redactor builds the configured redaction detector set.
+func (c *Config) BuildRedactor() (*redact.Redactor, error) {
+	rc := redact.DefaultConfig()
+	if c.Redaction != nil {
+		if c.Redaction.HighEntropyThreshold > 0 {
+			rc.HighEntropyThreshold = c.Redaction.HighEntropyThreshold
+		}
+		if c.Redaction.HighEntropyMinLength > 0 {
+			rc.HighEntropyMinLength = c.Redaction.HighEntropyMinLength
+		}
+		if c.Redaction.LongBase64MinLength > 0 {
+			rc.LongBase64MinLength = c.Redaction.LongBase64MinLength
+		}
+		if c.Redaction.LongHexMinLength > 0 {
+			rc.LongHexMinLength = c.Redaction.LongHexMinLength
+		}
+		rc.EmailAllowlist = append([]string(nil), c.Redaction.EmailAllowlist...)
+		rc.OperatorPatterns = append([]string(nil), c.Redaction.OperatorPatterns...)
+	}
+	return redact.New(rc)
 }
 
 // ResolveTokenFile returns the configured static token file path.

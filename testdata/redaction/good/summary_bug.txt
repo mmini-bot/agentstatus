@@ -1,0 +1,1 @@
+Triaging issue#123: a stale heartbeat can leave availability unknown until the next adapter heartbeat arrives.

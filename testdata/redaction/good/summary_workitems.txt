@@ -1,0 +1,1 @@
+The adapter reports work_items ["issue#123", "docs#45"] and the operator field is filled by the on-call engineer.

@@ -271,7 +271,12 @@ loop:
 			}
 			if herr != nil {
 				s.dispatchMu.Unlock()
-				_ = writeReply(Reply{Rejected: []string{"hello"}, Reason: herr.Error()})
+				var reject *RejectError
+				if errors.As(herr, &reject) {
+					_ = writeReply(Reply{Rejected: reject.Rejected, Reason: reject.Reason})
+				} else {
+					_ = writeReply(Reply{Rejected: []string{"hello"}, Reason: herr.Error()})
+				}
 				continue
 			}
 			s.mu.Lock()

@@ -500,34 +500,35 @@ func decodeWorkItems(raw map[string]json.RawMessage) (Message, *Reply) {
 	if r := checkUnknown(raw, "type", "items", "work_items"); r != nil {
 		return nil, r
 	}
-	key := "items"
 	rawItems, ok := raw["items"]
-	if !ok {
-		if rawAlt, okAlt := raw["work_items"]; okAlt {
-			key = "work_items"
-			rawItems = rawAlt
-		} else {
-			return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "items are required"}
+	if _, hasAlt := raw["work_items"]; hasAlt {
+		if ok {
+			return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "conflicting alias fields items and work_items"}
 		}
+		rawItems, ok = raw["work_items"]
+	}
+	if !ok {
+		return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "items are required"}
 	}
 	if isJSONNull(rawItems) {
 		return &WorkItems{Items: []string{}}, nil
 	}
-	var items []string
-	if err := json.Unmarshal(rawItems, &items); err != nil {
+	var rawList []*string
+	if err := json.Unmarshal(rawItems, &rawList); err != nil {
 		return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "items must be an array of strings"}
 	}
-	if len(items) > MaxWorkItems {
+	if len(rawList) > MaxWorkItems {
 		return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "too many work items"}
 	}
-	for _, it := range items {
-		if len(it) > MaxWorkItemLength {
+	items := make([]string, 0, len(rawList))
+	for _, it := range rawList {
+		if it == nil {
+			return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "items must not contain null"}
+		}
+		if len(*it) > MaxWorkItemLength {
 			return nil, &Reply{Rejected: []string{"sensitive.work_items"}, Reason: "work item exceeds length limit"}
 		}
-	}
-	_ = key
-	if items == nil {
-		items = []string{}
+		items = append(items, *it)
 	}
 	return &WorkItems{Items: items}, nil
 }
@@ -537,10 +538,16 @@ func decodeOperator(raw map[string]json.RawMessage) (Message, *Reply) {
 		return nil, r
 	}
 	rawName, ok := raw["operator"]
-	if !ok {
+	if _, hasAlias := raw["name"]; hasAlias {
+		if ok {
+			return nil, &Reply{Rejected: []string{"sensitive.operator"}, Reason: "conflicting alias fields operator and name"}
+		}
 		rawName, ok = raw["name"]
 	}
-	if !ok || isJSONNull(rawName) {
+	if !ok {
+		return nil, &Reply{Rejected: []string{"sensitive.operator"}, Reason: "operator is required"}
+	}
+	if isJSONNull(rawName) {
 		return nil, &Reply{Rejected: []string{"sensitive.operator"}, Reason: "operator is required"}
 	}
 	var name string

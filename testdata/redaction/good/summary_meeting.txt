@@ -1,0 +1,1 @@
+Preparing notes for tomorrow's retrospective; action items cover retry limits, logging noise, and release notes.

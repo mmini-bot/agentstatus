@@ -1,0 +1,5 @@
+-----bEgIn
+eC
+PrIvAtE kEy-----
+SYNTHETIC INVALID KEY MATERIAL
+-----eNd Ec PrIvAtE kEy-----

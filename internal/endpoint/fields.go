@@ -8,9 +8,10 @@ import "github.com/mmini-bot/agentstatus/internal/policy"
 var fieldLevels = map[string]policy.Level{
 	// Level 0 receives server information only; status snapshot metadata starts
 	// at level 1 alongside agent_id.
-	"schema":   policy.LevelPresence,
-	"level":    policy.LevelPresence,
-	"withheld": policy.LevelPresence,
+	"schema":          policy.LevelPresence,
+	"level":           policy.LevelPresence,
+	"withheld":        policy.LevelPresence,
+	"withheld_reason": policy.LevelHolder,
 
 	"agent_id": policy.LevelPresence,
 

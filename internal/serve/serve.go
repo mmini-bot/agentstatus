@@ -94,12 +94,18 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	}
 	_ = os.Remove(layout.RetentionMarker)
 
+	redactor, err := cfg.BuildRedactor()
+	if err != nil {
+		releaseLock()
+		return nil, err
+	}
 	store := endpoint.NewStore(endpoint.Config{
 		AgentID:         cfg.AgentID,
 		StaleAfter:      cfg.StaleAfter.Std(),
 		LostAfter:       cfg.LostAfter.Std(),
 		HangAfter:       cfg.HangAfter.Std(),
 		AdapterTracking: true,
+		Redactor:        redactor,
 	})
 
 	configuredPID := cfg.AgentPID
@@ -172,7 +178,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		Policy:     provider,
 		Logger:     logger,
 		StdioLevel: stdioLevel,
-		MaxLevel:   policy.LevelRuntime,
+		MaxLevel:   policy.LevelHolder,
 	})
 	if err != nil {
 		releaseLock()
@@ -554,6 +560,14 @@ func (e *Endpoint) currentAdapter(peer adapter.Peer) bool {
 func (e *Endpoint) OnAdapterHello(peer adapter.Peer, msg *adapter.Hello, at time.Time) error {
 	e.adapterMu.Lock()
 	defer e.adapterMu.Unlock()
+	if msg.AgentStart != "" {
+		if e.store.RedactionReject(msg.AgentStart) {
+			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "redaction"}
+		}
+		if !e.store.ValidStartToken(msg.AgentStart) {
+			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "invalid start token"}
+		}
+	}
 	var helloStarted time.Time
 	if msg.AgentStartedAt != "" {
 		parsed, err := time.Parse(time.RFC3339, msg.AgentStartedAt)
@@ -737,7 +751,9 @@ func (e *Endpoint) OnAdapterProgress(peer adapter.Peer, msg *adapter.Progress, a
 		v := *msg.StepsTotal
 		p.StepsTotal = &v
 	}
-	e.store.SetProgressFromAdapter(p, at)
+	if rejected := e.store.SetProgressFromAdapterChecked(p, at); len(rejected) > 0 {
+		return &adapter.RejectError{Rejected: rejected, Reason: "redaction"}
+	}
 	return nil
 }
 
@@ -762,7 +778,7 @@ func (e *Endpoint) OnAdapterRuntime(peer adapter.Peer, msg *adapter.Runtime, at 
 			return &adapter.RejectError{Rejected: []string{"runtime.started_at"}, Reason: "does not match verified process identity"}
 		}
 	}
-	rt := endpoint.Runtime{
+	rt, redactionRejected := e.store.RedactRuntimeForIngestion(endpoint.Runtime{
 		Harness:        msg.Harness,
 		HarnessVersion: msg.HarnessVersion,
 		Model:          msg.Model,
@@ -772,40 +788,63 @@ func (e *Endpoint) OnAdapterRuntime(peer adapter.Peer, msg *adapter.Runtime, at 
 		RSSBytes:       msg.RSSBytes,
 		ExitCode:       msg.ExitCode,
 		Signal:         msg.Signal,
-	}
+	})
 	if rejected := e.store.SetRuntimeInfoChecked(rt); rejected != "" {
 		return &adapter.RejectError{Rejected: []string{rejected}, Reason: "does not match recorded exit metadata"}
+	}
+	if len(redactionRejected) > 0 {
+		return &adapter.RejectError{Rejected: redactionRejected, Reason: "redaction"}
 	}
 	return nil
 }
 
-// OnAdapterSummary implements adapter.MessageSink. M2 has no sensitive block
-// and no redaction; the validated text is intentionally discarded.
+// OnAdapterSummary implements adapter.MessageSink. The summary is redacted at
+// ingestion and stored in memory in the sensitive block.
 func (e *Endpoint) OnAdapterSummary(peer adapter.Peer, msg *adapter.Summary, at time.Time) error {
 	e.adapterMu.Lock()
 	defer e.adapterMu.Unlock()
 	if !e.currentAdapter(peer) {
 		return errors.New("stale adapter connection")
 	}
+	switch e.store.SetConversationSummary(msg.Text) {
+	case endpoint.IngestRedactionRejected:
+		return &adapter.RejectError{Rejected: []string{"sensitive.conversation_summary"}, Reason: "redaction"}
+	case endpoint.IngestGone:
+		return nil
+	}
 	return nil
 }
 
-// OnAdapterWorkItems implements adapter.MessageSink. Discarded in M2.
+// OnAdapterWorkItems implements adapter.MessageSink. The whole list is
+// rejected if any item matches a detector.
 func (e *Endpoint) OnAdapterWorkItems(peer adapter.Peer, msg *adapter.WorkItems, at time.Time) error {
 	e.adapterMu.Lock()
 	defer e.adapterMu.Unlock()
 	if !e.currentAdapter(peer) {
 		return errors.New("stale adapter connection")
 	}
+	switch e.store.SetWorkItems(msg.Items) {
+	case endpoint.IngestRedactionRejected:
+		return &adapter.RejectError{Rejected: []string{"sensitive.work_items"}, Reason: "redaction"}
+	case endpoint.IngestGone:
+		return nil
+	}
 	return nil
 }
 
-// OnAdapterOperator implements adapter.MessageSink. Discarded in M2.
+// OnAdapterOperator implements adapter.MessageSink. The operator field is
+// redacted at ingestion and stored in memory in the sensitive block.
 func (e *Endpoint) OnAdapterOperator(peer adapter.Peer, msg *adapter.Operator, at time.Time) error {
 	e.adapterMu.Lock()
 	defer e.adapterMu.Unlock()
 	if !e.currentAdapter(peer) {
 		return errors.New("stale adapter connection")
+	}
+	switch e.store.SetOperator(msg.Name) {
+	case endpoint.IngestRedactionRejected:
+		return &adapter.RejectError{Rejected: []string{"sensitive.operator"}, Reason: "redaction"}
+	case endpoint.IngestGone:
+		return nil
 	}
 	return nil
 }
