@@ -5,11 +5,16 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M4 roster policy backend, helper commands and transport security, M5 S0-S4 resource subscriptions, M5 S5-S6 public roster packages and fleetview, M5 S7 adapter-check and the adapter guide, and M5 S8 the Hermes Agent reference adapter implemented.**
+Status: **M1 to M5 implemented** (local wrapper; supervisor and adapter
+protocol; redaction and the holder level; roster-backed policy backend and
+transport security; subscriptions; public roster packages; the fleetview
+example; adapter-check and the adapter guide; the Hermes Agent reference
+adapter). The milestones are recorded in [`CHANGELOG.md`](CHANGELOG.md).
 The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md), the M5
 design in [`docs/design/M5-design.md`](docs/design/M5-design.md), its SDK
-findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), and
-the roster wire format and request authentication specification in
+findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), the
+adapter guide in [`docs/adapters.md`](docs/adapters.md), and the roster wire
+format and request authentication specification in
 [`docs/roster-spec.md`](docs/roster-spec.md).
 
 ## Shape of the design
