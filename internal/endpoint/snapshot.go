@@ -13,13 +13,15 @@ import (
 // SchemaVersion is the snapshot schema version.
 const SchemaVersion = 1
 
-// Effective availability states used in M1.
+// Effective availability states.
 const (
-	StateUnknown   = "unknown"
-	StateAvailable = "available"
-	StateBusy      = "busy"
-	StateStalled   = "stalled"
-	StateGone      = "gone"
+	StateUnknown      = "unknown"
+	StateAvailable    = "available"
+	StateBusy         = "busy"
+	StateStalled      = "stalled"
+	StateUnresponsive = "unresponsive"
+	StateUnobserved   = "unobserved"
+	StateGone         = "gone"
 )
 
 // Process states reported in availability.process.

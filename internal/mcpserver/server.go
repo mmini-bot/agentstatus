@@ -35,10 +35,16 @@ const (
 	maxRequestBodyBytes = 4 << 20
 )
 
+// SnapshotStore supplies the unfiltered status snapshot. *endpoint.Store is
+// the normal implementation; stdio attach uses a local-socket-backed one.
+type SnapshotStore interface {
+	Snapshot() endpoint.Snapshot
+}
+
 // Config configures a Service.
 type Config struct {
 	AgentID    string
-	Store      *endpoint.Store
+	Store      SnapshotStore
 	Policy     policy.PolicyProvider // nil means HTTP callers get level 0
 	Logger     *slog.Logger
 	StdioLevel policy.Level

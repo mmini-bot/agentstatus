@@ -40,6 +40,17 @@ type Inputs struct {
 	HangAfter       time.Duration
 	StaleAfter      time.Duration
 	LostAfter       time.Duration
+
+	// M2 adapter-aware inputs. When AdapterTracking is false, Evaluate keeps
+	// the M1 fail-closed behaviour used by the embedded generic wrapper and
+	// its tests. When it is true, the full M2 state machine applies.
+	AdapterTracking      bool
+	Hello                bool
+	AdapterAlive         bool
+	ProgressDeclared     bool
+	ActivityDeclared     bool
+	BusySince            time.Time
+	LastProgressChangeAt time.Time
 }
 
 func normalizeDurations(in Inputs) Inputs {
@@ -56,9 +67,11 @@ func normalizeDurations(in Inputs) Inputs {
 }
 
 // Evaluate computes the effective availability from the inputs. Rules are
-// applied in pessimistic order. M1 maps stale or lost heartbeats to unknown
-// because the unresponsive and unobserved states are M2 states; no combination
-// of stale inputs can yield available or busy.
+// applied in pessimistic order so that no combination of stale, missing or
+// disconnected inputs can yield available or busy. In legacy mode (used by the
+// M1 embedded wrapper) stale heartbeats map to unknown; in M2 adapter mode
+// stale heartbeats map to unknown until lost, then unresponsive, and a dead or
+// disconnected adapter maps to unobserved.
 func Evaluate(in Inputs) Availability {
 	in = normalizeDurations(in)
 	now := in.Now
@@ -125,6 +138,9 @@ func Evaluate(in Inputs) Availability {
 			HangSuspected:  false,
 		}
 	}
+	if in.AdapterTracking {
+		return evaluateAdapter(in, now, age, ageMS)
+	}
 	if in.HeartbeatAt.IsZero() {
 		return Availability{
 			Effective:      StateUnknown,
@@ -142,6 +158,65 @@ func Evaluate(in Inputs) Availability {
 			HangSuspected:  false,
 		}
 	}
+	return reportedAvailability(in, now, ageMS)
+}
+
+func evaluateAdapter(in Inputs, now time.Time, age time.Duration, ageMS int64) Availability {
+	if !in.Hello {
+		// The adapter has not introduced itself yet.
+		return Availability{
+			Effective:      StateUnknown,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	}
+	if !in.AdapterAlive {
+		// Process verification has passed, so the agent is alive; a dead or
+		// disconnected adapter is unobserved rather than healthy or gone.
+		return Availability{
+			Effective:      StateUnobserved,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	}
+	if in.HeartbeatAt.IsZero() {
+		return Availability{
+			Effective:      StateUnknown,
+			HeartbeatAgeMS: 0,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	}
+	if age > in.LostAfter {
+		return Availability{
+			Effective:      StateUnresponsive,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	}
+	if age > in.StaleAfter {
+		// Stale but not yet lost. Fail closed: a stale heartbeat must never
+		// yield available or busy; heartbeat_age_ms tells level-2 callers how
+		// old the last heartbeat is.
+		return Availability{
+			Effective:      StateUnknown,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	}
+	return reportedAvailability(in, now, ageMS)
+}
+
+func reportedAvailability(in Inputs, now time.Time, ageMS int64) Availability {
+	if in.AdapterTracking {
+		return reportedAdapterAvailability(in, now, ageMS)
+	}
+	// Legacy M1 behaviour: hang detection applies to both busy and idle
+	// reported states using the original started_at/output/CPU activity rule.
 	switch in.ReportedState {
 	case ReportedBusy:
 		if hangSuspected(in, now) {
@@ -183,6 +258,7 @@ func Evaluate(in Inputs) Availability {
 	}
 }
 
+// hangSuspected is the original M1 generic-wrapper rule.
 func hangSuspected(in Inputs, now time.Time) bool {
 	ref := in.StartedAt
 	if ref.IsZero() {
@@ -207,6 +283,91 @@ func hangSuspected(in Inputs, now time.Time) bool {
 	return outAge > in.HangAfter && cpuAge > in.HangAfter
 }
 
+// reportedAdapterAvailability implements the M2 adapter-aware rules. Hang
+// detection is scoped to a reported busy interval.
+func reportedAdapterAvailability(in Inputs, now time.Time, ageMS int64) Availability {
+	switch in.ReportedState {
+	case ReportedBusy:
+		if adapterHangSuspected(in, now) {
+			return Availability{
+				Effective:      StateStalled,
+				HeartbeatAgeMS: ageMS,
+				Process:        ProcessRunning,
+				HangSuspected:  true,
+			}
+		}
+		return Availability{
+			Effective:      StateBusy,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	case ReportedIdle, StateAvailable:
+		// An idle adapter is never hung: hang detection applies only while
+		// the adapter reports a busy interval.
+		return Availability{
+			Effective:      StateAvailable,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	default:
+		return Availability{
+			Effective:      StateUnknown,
+			HeartbeatAgeMS: ageMS,
+			Process:        ProcessRunning,
+			HangSuspected:  false,
+		}
+	}
+}
+
+func adapterHangSuspected(in Inputs, now time.Time) bool {
+	// Hang detection is only meaningful during a reported busy interval.
+	if in.ReportedState != ReportedBusy {
+		return false
+	}
+	if in.ProgressDeclared {
+		// A declared progress signal starts its timer at the beginning of the
+		// current busy interval, not at hello or at a previous idle period.
+		// The timer is reset only by an actual progress change.
+		ref := laterTime(in.BusySince, in.LastProgressChangeAt)
+		if ref.IsZero() {
+			ref = in.HeartbeatAt
+		}
+		if ref.IsZero() {
+			return false
+		}
+		return now.Sub(ref) > in.HangAfter
+	}
+	// Generic wrapper activity rule. It requires explicit activity evidence
+	// (output and CPU timestamps). An adapter that only declared heartbeat (or
+	// otherwise has no usable activity signal) can never be marked stalled.
+	if !in.ActivityDeclared {
+		return false
+	}
+	if in.LastOutputAt.IsZero() || in.LastCPUChangeAt.IsZero() {
+		return false
+	}
+	outRef := laterTime(in.LastOutputAt, in.BusySince)
+	cpuRef := laterTime(in.LastCPUChangeAt, in.BusySince)
+	outAge := now.Sub(outRef)
+	cpuAge := now.Sub(cpuRef)
+	if outAge < 0 {
+		outAge = 0
+	}
+	if cpuAge < 0 {
+		cpuAge = 0
+	}
+	return outAge > in.HangAfter && cpuAge > in.HangAfter
+}
+
+func laterTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
 // Config configures a Store.
 type Config struct {
 	AgentID    string
@@ -214,6 +375,10 @@ type Config struct {
 	LostAfter  time.Duration
 	HangAfter  time.Duration
 	Now        func() time.Time
+	// AdapterTracking enables the full M2 adapter-aware state machine
+	// (unresponsive, unobserved, declared progress hang detection). The M1
+	// embedded wrapper leaves it false to keep its fail-closed behaviour.
+	AdapterTracking bool
 }
 
 // Heartbeat is a heartbeat message from the wrapper to the endpoint.
@@ -250,6 +415,14 @@ type Store struct {
 	goneAt   time.Time
 	runtime  Runtime
 	progress Progress
+
+	adapterHello     bool
+	adapterAlive     bool
+	adapterPID       int
+	progressDeclared bool
+	activityDeclared bool
+	busySince        time.Time
+	lastProgressAt   time.Time
 
 	avail   Availability
 	version uint64
@@ -307,6 +480,14 @@ func (s *Store) inputsLocked(now time.Time) Inputs {
 		HangAfter:       s.cfg.HangAfter,
 		StaleAfter:      s.cfg.StaleAfter,
 		LostAfter:       s.cfg.LostAfter,
+
+		AdapterTracking:      s.cfg.AdapterTracking,
+		Hello:                s.adapterHello,
+		AdapterAlive:         s.adapterAlive,
+		ProgressDeclared:     s.progressDeclared,
+		ActivityDeclared:     s.activityDeclared,
+		BusySince:            s.busySince,
+		LastProgressChangeAt: s.lastProgressAt,
 	}
 }
 
@@ -337,6 +518,8 @@ func (s *Store) refreshLocked(now time.Time) bool {
 }
 
 // SetProcess records the launched child PID and its process start time token.
+// The token is only an expectation until a process observation verifies it
+// against the OS, so live availability stays unknown after this call.
 func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -346,6 +529,7 @@ func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 	if startedAt.IsZero() {
 		startedAt = s.now()
 	}
+	identityChanged := s.pid != pid || s.expectedStart != startTime
 	changed := false
 	if s.pid != pid {
 		s.pid = pid
@@ -355,21 +539,55 @@ func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 		s.expectedStart = startTime
 		changed = true
 	}
-	if s.observedStart != startTime {
-		s.observedStart = startTime
-		changed = true
-	}
 	if !s.startedAt.Equal(startedAt) {
 		s.startedAt = startedAt
 		changed = true
 	}
-	observation := ProcessObservationUnknown
-	if startTime != "" {
-		observation = ProcessObservationAlive
-	}
-	if s.process != observation {
-		s.process = observation
+	if s.observedStart != "" {
+		s.observedStart = ""
 		changed = true
+	}
+	if s.process != ProcessObservationUnknown {
+		s.process = ProcessObservationUnknown
+		changed = true
+	}
+	if !s.heartbeatAt.IsZero() {
+		s.heartbeatAt = time.Time{}
+		changed = true
+	}
+	if !s.busySince.IsZero() {
+		s.busySince = time.Time{}
+		changed = true
+	}
+	if identityChanged {
+		if s.adapterHello {
+			s.adapterHello = false
+			changed = true
+		}
+		if s.adapterAlive {
+			s.adapterAlive = false
+			changed = true
+		}
+		if s.progressDeclared {
+			s.progressDeclared = false
+			changed = true
+		}
+		if s.activityDeclared {
+			s.activityDeclared = false
+			changed = true
+		}
+		if !s.lastProgressAt.IsZero() {
+			s.lastProgressAt = time.Time{}
+			changed = true
+		}
+		if !s.lastOutputAt.IsZero() {
+			s.lastOutputAt = time.Time{}
+			changed = true
+		}
+		if !s.lastCPUChangeAt.IsZero() {
+			s.lastCPUChangeAt = time.Time{}
+			changed = true
+		}
 	}
 	if s.runtime.PID != pid {
 		s.runtime.PID = pid
@@ -388,13 +606,64 @@ func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 }
 
 // SetRuntimeInfo updates the static runtime fields. Zero fields are ignored.
+// The verified process identity (PID and start time) is authoritative and is
+// never overwritten by runtime messages; conflicting values are ignored here
+// and rejected by the endpoint before they reach the store. Exit metadata is
+// still accepted after the agent is marked gone so a late wrapper report is
+// not lost, but once recorded it is never replaced by a conflicting value.
 func (s *Store) SetRuntimeInfo(rt Runtime) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gone {
+	if s.runtimeConflictLocked(rt) != "" {
 		return
 	}
+	s.applyRuntimeInfoLocked(rt)
+}
+
+// SetRuntimeInfoChecked applies rt unless it would replace an already recorded
+// exit code or signal with a different value. On conflict it applies nothing
+// and returns the rejected field path (runtime.exit_code or runtime.signal).
+func (s *Store) SetRuntimeInfoChecked(rt Runtime) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if field := s.runtimeConflictLocked(rt); field != "" {
+		return field
+	}
+	s.applyRuntimeInfoLocked(rt)
+	return ""
+}
+
+func (s *Store) runtimeConflictLocked(rt Runtime) string {
+	if rt.ExitCode != nil && s.runtime.ExitCode != nil && *rt.ExitCode != *s.runtime.ExitCode {
+		return "runtime.exit_code"
+	}
+	if rt.Signal != nil && s.runtime.Signal != nil && *rt.Signal != *s.runtime.Signal {
+		return "runtime.signal"
+	}
+	return ""
+}
+
+func (s *Store) applyRuntimeInfoLocked(rt Runtime) {
 	changed := false
+	setExit := func() {
+		if rt.ExitCode != nil && s.runtime.ExitCode == nil {
+			v := *rt.ExitCode
+			s.runtime.ExitCode = &v
+			changed = true
+		}
+		if rt.Signal != nil && s.runtime.Signal == nil {
+			v := *rt.Signal
+			s.runtime.Signal = &v
+			changed = true
+		}
+	}
+	if s.gone {
+		setExit()
+		if changed {
+			s.version++
+		}
+		return
+	}
 	if rt.Harness != "" && s.runtime.Harness != rt.Harness {
 		s.runtime.Harness = rt.Harness
 		changed = true
@@ -411,11 +680,12 @@ func (s *Store) SetRuntimeInfo(rt Runtime) {
 		s.runtime.Host = rt.Host
 		changed = true
 	}
-	if rt.PID != 0 && s.runtime.PID != rt.PID {
+	identityStarted := FormatTime(s.startedAt)
+	if rt.PID != 0 && s.pid > 0 && rt.PID == s.pid && s.runtime.PID != rt.PID {
 		s.runtime.PID = rt.PID
 		changed = true
 	}
-	if rt.StartedAt != "" && s.runtime.StartedAt != rt.StartedAt {
+	if rt.StartedAt != "" && !s.startedAt.IsZero() && rt.StartedAt == identityStarted && s.runtime.StartedAt != rt.StartedAt {
 		s.runtime.StartedAt = rt.StartedAt
 		changed = true
 	}
@@ -423,20 +693,7 @@ func (s *Store) SetRuntimeInfo(rt Runtime) {
 		s.runtime.RSSBytes = rt.RSSBytes
 		changed = true
 	}
-	if rt.ExitCode != nil {
-		v := *rt.ExitCode
-		if s.runtime.ExitCode == nil || *s.runtime.ExitCode != v {
-			s.runtime.ExitCode = &v
-			changed = true
-		}
-	}
-	if rt.Signal != nil {
-		v := *rt.Signal
-		if s.runtime.Signal == nil || *s.runtime.Signal != v {
-			s.runtime.Signal = &v
-			changed = true
-		}
-	}
+	setExit()
 	if changed {
 		s.version++
 	}
@@ -502,17 +759,47 @@ func (s *Store) Heartbeat(h Heartbeat) {
 		s.heartbeatAt = at
 		changed = true
 	}
-	if h.State != "" && s.reportedState != h.State {
-		s.reportedState = h.State
-		changed = true
-	}
-	if !h.LastOutputAt.IsZero() && !s.lastOutputAt.Equal(h.LastOutputAt) {
-		s.lastOutputAt = h.LastOutputAt
-		changed = true
-	}
-	if !h.LastCPUChangeAt.IsZero() && !s.lastCPUChangeAt.Equal(h.LastCPUChangeAt) {
-		s.lastCPUChangeAt = h.LastCPUChangeAt
-		changed = true
+	if !s.cfg.AdapterTracking {
+		// Preserve the original M1 generic-wrapper heartbeat semantics.
+		if h.State != "" && s.reportedState != h.State {
+			s.reportedState = h.State
+			changed = true
+		}
+		if !h.LastOutputAt.IsZero() && !s.lastOutputAt.Equal(h.LastOutputAt) {
+			s.lastOutputAt = h.LastOutputAt
+			changed = true
+		}
+		if !h.LastCPUChangeAt.IsZero() && !s.lastCPUChangeAt.Equal(h.LastCPUChangeAt) {
+			s.lastCPUChangeAt = h.LastCPUChangeAt
+			changed = true
+		}
+	} else {
+		if h.State != "" {
+			oldState := s.reportedState
+			if oldState != h.State {
+				s.reportedState = h.State
+				changed = true
+			}
+			if h.State == ReportedBusy {
+				if oldState != ReportedBusy || s.busySince.IsZero() {
+					s.busySince = at
+					changed = true
+				}
+			} else if !s.busySince.IsZero() {
+				s.busySince = time.Time{}
+				changed = true
+			}
+		}
+		if s.activityDeclared {
+			if !h.LastOutputAt.IsZero() && (s.lastOutputAt.IsZero() || h.LastOutputAt.After(s.lastOutputAt)) {
+				s.lastOutputAt = h.LastOutputAt
+				changed = true
+			}
+			if !h.LastCPUChangeAt.IsZero() && (s.lastCPUChangeAt.IsZero() || h.LastCPUChangeAt.After(s.lastCPUChangeAt)) {
+				s.lastCPUChangeAt = h.LastCPUChangeAt
+				changed = true
+			}
+		}
 	}
 	if h.OutputBytes != s.outputBytes {
 		s.outputBytes = h.OutputBytes
@@ -598,11 +885,11 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 		s.avail.Process = ProcessGone
 		s.avail.HangSuspected = false
 		s.avail.HeartbeatAgeMS = Evaluate(s.inputsLocked(at)).HeartbeatAgeMS
-		if exitCode != nil {
+		if exitCode != nil && s.runtime.ExitCode == nil {
 			v := *exitCode
 			s.runtime.ExitCode = &v
 		}
-		if signal != nil {
+		if signal != nil && s.runtime.Signal == nil {
 			v := *signal
 			s.runtime.Signal = &v
 		}
@@ -610,19 +897,15 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 		return
 	}
 	changed := false
-	if exitCode != nil {
+	if exitCode != nil && s.runtime.ExitCode == nil {
 		v := *exitCode
-		if s.runtime.ExitCode == nil || *s.runtime.ExitCode != v {
-			s.runtime.ExitCode = &v
-			changed = true
-		}
+		s.runtime.ExitCode = &v
+		changed = true
 	}
-	if signal != nil {
+	if signal != nil && s.runtime.Signal == nil {
 		v := *signal
-		if s.runtime.Signal == nil || *s.runtime.Signal != v {
-			s.runtime.Signal = &v
-			changed = true
-		}
+		s.runtime.Signal = &v
+		changed = true
 	}
 	if changed {
 		s.version++
@@ -647,7 +930,10 @@ func (s *Store) Refresh(at time.Time) {
 func (s *Store) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	return s.snapshotLocked(s.now())
+}
+
+func (s *Store) snapshotLocked(now time.Time) Snapshot {
 	if !s.gone {
 		_ = s.refreshLocked(now)
 	}
@@ -678,6 +964,27 @@ func (s *Store) Snapshot() Snapshot {
 		v := *rt.Signal
 		rt.Signal = &v
 	}
+	progress := Progress{
+		Phase:             s.progress.Phase,
+		Step:              cloneInt64Ptr(s.progress.Step),
+		StepsTotal:        cloneInt64Ptr(s.progress.StepsTotal),
+		LastProgressAgeMS: cloneInt64Ptr(s.progress.LastProgressAgeMS),
+	}
+	if !s.lastProgressAt.IsZero() && !s.gone {
+		age := now.Sub(s.lastProgressAt)
+		if age < 0 {
+			age = 0
+		}
+		ms := age.Milliseconds()
+		progress.LastProgressAgeMS = &ms
+	} else if !s.lastProgressAt.IsZero() && s.gone {
+		age := s.goneAt.Sub(s.lastProgressAt)
+		if age < 0 {
+			age = 0
+		}
+		ms := age.Milliseconds()
+		progress.LastProgressAgeMS = &ms
+	}
 	return Snapshot{
 		Schema:  SchemaVersion,
 		AgentID: s.cfg.AgentID,
@@ -689,12 +996,7 @@ func (s *Store) Snapshot() Snapshot {
 			Process:        ev.Process,
 			HangSuspected:  ev.HangSuspected,
 		},
-		Progress: Progress{
-			Phase:             s.progress.Phase,
-			Step:              cloneInt64Ptr(s.progress.Step),
-			StepsTotal:        cloneInt64Ptr(s.progress.StepsTotal),
-			LastProgressAgeMS: cloneInt64Ptr(s.progress.LastProgressAgeMS),
-		},
+		Progress:  progress,
 		Runtime:   rt,
 		Sensitive: nil,
 		Withheld:  []string{},

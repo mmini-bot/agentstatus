@@ -39,7 +39,10 @@ const (
 
 // Config configures one wrapper run.
 type Config struct {
-	Store                *endpoint.Store
+	Store *endpoint.Store
+	// Reporter overrides Store as the wrapper's status sink when non-nil.
+	// It is used by `agentstatus run` in external endpoint mode.
+	Reporter             Reporter
 	Command              []string
 	Stdin                io.Reader // nil connects the child to /dev/null
 	Stdout               io.Writer // nil uses os.Stdout
@@ -123,8 +126,12 @@ func wrapperReportedState(now time.Time, lastOutput, lastCPU time.Time, idleAfte
 // stdio, sends heartbeats to the endpoint, and returns when the child exits.
 // It marks the endpoint snapshot gone before returning.
 func Run(ctx context.Context, cfg Config) (*Result, error) {
-	if cfg.Store == nil {
+	if cfg.Store == nil && cfg.Reporter == nil {
 		return nil, errors.New("adapter: nil store")
+	}
+	var reporter Reporter = cfg.Reporter
+	if reporter == nil {
+		reporter = &storeReporter{store: cfg.Store}
 	}
 	if len(cfg.Command) == 0 || cfg.Command[0] == "" {
 		return nil, errors.New("adapter: empty command")
@@ -238,8 +245,15 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			"pid", pid, "error", startErr)
 	}
 
-	cfg.Store.SetProcess(pid, startTime, startedAt)
-	cfg.Store.SetRuntimeInfo(endpoint.Runtime{
+	if err := reporter.SetProcess(pid, startTime, startedAt); err != nil {
+		_ = SignalGroup(pid, syscall.SIGKILL)
+		_, _ = cmd.Process.Wait()
+		closeAll()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return nil, fmt.Errorf("adapter: reporting process start: %w", err)
+	}
+	_ = reporter.SetRuntimeInfo(endpoint.Runtime{
 		Harness:        cfg.Harness,
 		HarnessVersion: cfg.HarnessVersion,
 		Host:           cfg.Hostname,
@@ -248,7 +262,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	})
 
 	initial := sampleProcess(pid, startTime)
-	verified := observeSample(cfg.Store, initial, startTime, time.Now())
+	verified := observeSampleReporter(reporter, initial, startTime, time.Now())
 	var prevTicks, rss uint64
 	if verified {
 		prevTicks = initial.cpuTicks
@@ -258,7 +272,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	// once the process identity and activity are known.
 	lastOut, lastCPU, outBytes := tracker.snapshot()
 	now := time.Now()
-	cfg.Store.Heartbeat(endpoint.Heartbeat{
+	if err := reporter.Heartbeat(endpoint.Heartbeat{
 		At:              now,
 		State:           wrapperReportedState(now, lastOut, lastCPU, cfg.IdleAfter),
 		LastOutputAt:    lastOut,
@@ -266,7 +280,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		OutputBytes:     outBytes,
 		CPUTimeTicks:    prevTicks,
 		RSSBytes:        rss,
-	})
+	}); err != nil {
+		cfg.Logger.Debug("initial heartbeat report failed", "error", err)
+	}
 	if cfg.OnReady != nil {
 		cfg.OnReady()
 	}
@@ -322,7 +338,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			killCh = nil
 		case at := <-heartbeatTicker.C:
 			sample := sampleProcess(pid, startTime)
-			if observeSample(cfg.Store, sample, startTime, at) {
+			if observeSampleReporter(reporter, sample, startTime, at) {
 				if sample.rssBytes != 0 {
 					rss = sample.rssBytes
 				}
@@ -332,7 +348,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 				}
 			}
 			lastOut, lastCPU, outBytes = tracker.snapshot()
-			cfg.Store.Heartbeat(endpoint.Heartbeat{
+			if err := reporter.Heartbeat(endpoint.Heartbeat{
 				At:              at,
 				State:           wrapperReportedState(at, lastOut, lastCPU, cfg.IdleAfter),
 				LastOutputAt:    lastOut,
@@ -340,9 +356,11 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 				OutputBytes:     outBytes,
 				CPUTimeTicks:    prevTicks,
 				RSSBytes:        rss,
-			})
+			}); err != nil {
+				cfg.Logger.Debug("heartbeat report failed", "error", err)
+			}
 		case at := <-processTicker.C:
-			observeSample(cfg.Store, sampleProcess(pid, startTime), startTime, at)
+			_ = observeSampleReporter(reporter, sampleProcess(pid, startTime), startTime, at)
 		case waitErr = <-waitCh:
 			exited = true
 			exitAt = time.Now()
@@ -372,7 +390,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			cfg.Logger.Debug("child wait returned non-exit error", "error", waitErr)
 		}
 	}
-	cfg.Store.MarkGone(exitAt, &exitCode, sigPtr)
+	if err := reporter.MarkGone(exitAt, &exitCode, sigPtr); err != nil {
+		cfg.Logger.Debug("gone report failed", "error", err)
+	}
 
 	drained := make(chan struct{})
 	go func() {
@@ -410,20 +430,20 @@ func drainPipe(r *os.File, w io.Writer, tracker *activityTracker, wg *sync.WaitG
 	}
 }
 
-func observeSample(store *endpoint.Store, sample processSample, expectedStart string, at time.Time) bool {
+func observeSampleReporter(reporter Reporter, sample processSample, expectedStart string, at time.Time) bool {
 	switch sample.state {
 	case processSampleGone:
-		store.ObserveProcess(endpoint.ProcessObservationGone, sample.start, at)
+		_ = reporter.ObserveProcess(endpoint.ProcessObservationGone, sample.start, at)
 		return false
 	case processSampleAlive:
 		if expectedStart == "" || sample.start == "" || sample.start != expectedStart {
-			store.ObserveProcess(endpoint.ProcessObservationUnknown, sample.start, at)
+			_ = reporter.ObserveProcess(endpoint.ProcessObservationUnknown, sample.start, at)
 			return false
 		}
-		store.ObserveProcess(endpoint.ProcessObservationAlive, sample.start, at)
+		_ = reporter.ObserveProcess(endpoint.ProcessObservationAlive, sample.start, at)
 		return true
 	default:
-		store.ObserveProcess(endpoint.ProcessObservationUnknown, "", at)
+		_ = reporter.ObserveProcess(endpoint.ProcessObservationUnknown, "", at)
 		return false
 	}
 }

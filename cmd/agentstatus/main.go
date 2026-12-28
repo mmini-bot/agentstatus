@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -37,6 +38,12 @@ func realMain(args []string) int {
 	switch args[0] {
 	case "run":
 		return runCLI(args[1:])
+	case "serve":
+		return serveCLI(args[1:])
+	case "supervise":
+		return superviseCLI(args[1:])
+	case "register":
+		return registerCLI(args[1:])
 	case "token":
 		if len(args) < 2 || args[1] != "new" {
 			printTopUsage(os.Stderr)
@@ -56,10 +63,14 @@ func realMain(args []string) int {
 func printTopUsage(w *os.File) {
 	fmt.Fprint(w, `Usage:
   agentstatus run [flags] -- <command> [args...]
+  agentstatus serve [flags]
+  agentstatus supervise [flags]
+  agentstatus register [flags]
   agentstatus token new [flags]
 
-M1 provides the local wrapper slice: run a command with an embedded MCP
-endpoint that reports whether it is available, busy, stalled, unknown or gone.
+M2 provides the local wrapper, a standalone per-agent endpoint (serve), the
+per-host supervisor (supervise), dynamic registration (register), and the
+adapter socket protocol.
 `)
 }
 
@@ -190,12 +201,20 @@ type runOptions struct {
 	retention    time.Duration
 	heartbeat    time.Duration
 	command      []string
+
+	adapterSocket    string
+	register         bool
+	supervisorSocket string
 }
 
 func parseRunFlags(args []string) (*runOptions, int) {
+	return parseRunFlagsTo(args, os.Stderr)
+}
+
+func parseRunFlagsTo(args []string, stderr io.Writer) (*runOptions, int) {
 	opts := &runOptions{}
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(stderr)
 	fs.StringVar(&opts.agentID, "agent-id", "agent-"+randomHex(2), "agent ID reported in the snapshot")
 	fs.StringVar(&opts.tokenFile, "token-file", "", "path to the static-token JSON file (HTTP transport)")
 	fs.StringVar(&opts.httpAddr, "http", "127.0.0.1:0", "loopback listen address for the Streamable HTTP endpoint at /mcp")
@@ -208,12 +227,15 @@ func parseRunFlags(args []string) (*runOptions, int) {
 	fs.DurationVar(&opts.retention, "retention", 24*time.Hour, "how long the endpoint keeps answering after the child exits")
 	fs.DurationVar(&opts.retention, "retain", 24*time.Hour, "alias for --retention")
 	fs.DurationVar(&opts.heartbeat, "heartbeat-interval", adapter.DefaultHeartbeatInterval, "wrapper heartbeat ticker interval")
+	fs.StringVar(&opts.adapterSocket, "adapter-socket", "", "send adapter protocol messages to this endpoint Unix socket instead of embedding an endpoint")
+	fs.BoolVar(&opts.register, "register", false, "register this agent with a supervisor control socket and use the endpoint it returns")
+	fs.StringVar(&opts.supervisorSocket, "supervisor-socket", "", "supervisor control socket for --register (default: runtime-dir/control.sock)")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stdout, "Usage: agentstatus run [flags] -- <command> [args...]\n\n")
-		fmt.Fprintf(os.Stdout, "Starts <command> in its own process group and serves status for it from an\nembedded MCP endpoint in the same process. Exits with the child's exit status\nafter the retention period (or when interrupted).\n\nIn --stdio mode the MCP protocol owns stdin/stdout, so the child's stdout and\nstderr are forwarded to stderr and its stdin is /dev/null.\n\nFlags:\n")
+		fmt.Fprintf(os.Stdout, "Starts <command> in its own process group and serves status for it from an\nembedded MCP endpoint in the same process. Exits with the child's exit status\nafter the retention period (or when interrupted).\n\nWith --adapter-socket the command is wrapped as an adapter client talking to\nan existing endpoint socket instead of embedding an MCP endpoint. With\n--register it first registers the agent and its PID with a supervisor and\nthen talks to the endpoint socket the supervisor returns. In both external\nmodes run exits with the child's status as soon as the child exits because\nthe external endpoint owns retention.\n\nIn --stdio mode the MCP protocol owns stdin/stdout, so the child's stdout and\nstderr are forwarded to stderr and its stdin is /dev/null.\n\nFlags:\n")
 		fs.SetOutput(os.Stdout)
 		fs.PrintDefaults()
-		fs.SetOutput(os.Stderr)
+		fs.SetOutput(stderr)
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -228,50 +250,62 @@ func parseRunFlags(args []string) (*runOptions, int) {
 	})
 	opts.command = fs.Args()
 	if len(opts.command) == 0 || opts.command[0] == "" {
-		fmt.Fprintf(os.Stderr, "agentstatus run: a command is required after --\n\n")
+		fmt.Fprintf(stderr, "agentstatus run: a command is required after --\n\n")
 		fs.Usage()
 		return nil, 2
 	}
 	if opts.stdio && opts.httpExplicit {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --stdio and --http are mutually exclusive\n")
+		fmt.Fprintf(stderr, "agentstatus run: --stdio and --http are mutually exclusive\n")
+		return nil, 2
+	}
+	if opts.adapterSocket != "" && opts.register {
+		fmt.Fprintf(stderr, "agentstatus run: --adapter-socket and --register are mutually exclusive\n")
+		return nil, 2
+	}
+	if (opts.adapterSocket != "" || opts.register) && opts.stdio {
+		fmt.Fprintf(stderr, "agentstatus run: --stdio cannot be combined with an external endpoint flag\n")
+		return nil, 2
+	}
+	if (opts.adapterSocket != "" || opts.register) && opts.httpExplicit {
+		fmt.Fprintf(stderr, "agentstatus run: --http cannot be combined with an external endpoint flag\n")
 		return nil, 2
 	}
 	if opts.stdioLevel < 0 || opts.stdioLevel > 2 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --stdio-level must be between 0 and 2 in M1\n")
+		fmt.Fprintf(stderr, "agentstatus run: --stdio-level must be between 0 and 2 in M1\n")
 		return nil, 2
 	}
 	if opts.idleAfter <= 0 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --idle-after must be positive\n")
+		fmt.Fprintf(stderr, "agentstatus run: --idle-after must be positive\n")
 		return nil, 2
 	}
 	if opts.hangAfter <= 0 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --hang-after must be positive\n")
+		fmt.Fprintf(stderr, "agentstatus run: --hang-after must be positive\n")
 		return nil, 2
 	}
 	if opts.staleAfter <= 0 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --stale-after must be positive\n")
+		fmt.Fprintf(stderr, "agentstatus run: --stale-after must be positive\n")
 		return nil, 2
 	}
 	if opts.lostAfter <= 0 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --lost-after must be positive\n")
+		fmt.Fprintf(stderr, "agentstatus run: --lost-after must be positive\n")
 		return nil, 2
 	}
 	if opts.retention < 0 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --retention must not be negative\n")
+		fmt.Fprintf(stderr, "agentstatus run: --retention must not be negative\n")
 		return nil, 2
 	}
 	if opts.heartbeat <= 0 {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --heartbeat-interval must be positive\n")
+		fmt.Fprintf(stderr, "agentstatus run: --heartbeat-interval must be positive\n")
 		return nil, 2
 	}
 	if opts.agentID == "" {
-		fmt.Fprintf(os.Stderr, "agentstatus run: --agent-id must not be empty\n")
+		fmt.Fprintf(stderr, "agentstatus run: --agent-id must not be empty\n")
 		return nil, 2
 	}
 	if !opts.stdio {
 		normalized, err := mcpserver.ValidateLoopbackListenAddr(opts.httpAddr)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "agentstatus run: %v\n", err)
+			fmt.Fprintf(stderr, "agentstatus run: %v\n", err)
 			return nil, 2
 		}
 		opts.httpAddr = normalized
@@ -300,11 +334,16 @@ func stopExitCode(sig int32) int {
 }
 
 func runCLI(args []string) int {
-	opts, code := parseRunFlags(args)
+	stderr := os.Stderr
+	opts, code := parseRunFlagsTo(args, stderr)
 	if code >= 0 {
 		return code
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	if opts.adapterSocket != "" || opts.register {
+		return runExternalCLI(opts, logger)
+	}
 
 	var provider policy.PolicyProvider
 	var staticTokens *policy.StaticTokens
@@ -331,7 +370,7 @@ func runCLI(args []string) int {
 		StdioLevel: policy.Level(opts.stdioLevel),
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agentstatus run: %v\n", err)
+		fmt.Fprintf(stderr, "agentstatus run: %v\n", err)
 		return 1
 	}
 
@@ -397,14 +436,14 @@ func runCLI(args []string) int {
 	if !opts.stdio {
 		ln, err := net.Listen("tcp", opts.httpAddr)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "agentstatus run: listening on %s: %v\n", opts.httpAddr, err)
+			fmt.Fprintf(stderr, "agentstatus run: listening on %s: %v\n", opts.httpAddr, err)
 			stopSignals()
 			svc.Close()
 			return 1
 		}
 		if err := mcpserver.VerifyLoopbackListenerAddr(ln.Addr()); err != nil {
 			_ = ln.Close()
-			fmt.Fprintf(os.Stderr, "agentstatus run: %v\n", err)
+			fmt.Fprintf(stderr, "agentstatus run: %v\n", err)
 			stopSignals()
 			svc.Close()
 			return 1
@@ -447,12 +486,12 @@ func runCLI(args []string) int {
 	if opts.stdio {
 		// In stdio mode MCP owns stdin/stdout; keep the MCP stream clean.
 		adapterCfg.Stdin = nil
-		adapterCfg.Stdout = os.Stderr
-		adapterCfg.Stderr = os.Stderr
+		adapterCfg.Stdout = stderr
+		adapterCfg.Stderr = stderr
 	} else {
 		adapterCfg.Stdin = os.Stdin
 		adapterCfg.Stdout = os.Stdout
-		adapterCfg.Stderr = os.Stderr
+		adapterCfg.Stderr = stderr
 	}
 	go func() {
 		res, err := adapterRun(adapterCtx, adapterCfg)
@@ -514,7 +553,7 @@ startupWait:
 		if pid := childPID.Load(); pid > 0 {
 			_ = adapter.SignalGroup(int(pid), syscall.SIGKILL)
 		}
-		fmt.Fprintf(os.Stderr, "agentstatus run: %v\n", outcome.err)
+		fmt.Fprintf(stderr, "agentstatus run: %v\n", outcome.err)
 		cleanupServing(svc, httpServer, listener, stdioCancel, stdioErrCh, !stdioExited, opts.stdio)
 		stopSignals()
 		return 1
@@ -528,7 +567,7 @@ startupWait:
 				stdioErrCh <- svc.ServeStdio(ctx)
 			}()
 		} else {
-			fmt.Fprintf(os.Stderr, "agentstatus: MCP endpoint listening on http://%s/mcp\n", listener.Addr().String())
+			fmt.Fprintf(stderr, "agentstatus: MCP endpoint listening on http://%s/mcp\n", listener.Addr().String())
 			httpServer = &http.Server{
 				Handler:           svc.Handler(),
 				ReadHeaderTimeout: 10 * time.Second,
@@ -578,7 +617,7 @@ startupWait:
 
 	childPID.Store(0)
 	if outcome.err != nil {
-		fmt.Fprintf(os.Stderr, "agentstatus run: %v\n", outcome.err)
+		fmt.Fprintf(stderr, "agentstatus run: %v\n", outcome.err)
 		cleanupServing(svc, httpServer, listener, stdioCancel, stdioErrCh, !stdioExited, opts.stdio)
 		stopSignals()
 		if stopRequested.Load() && errors.Is(outcome.err, context.Canceled) {

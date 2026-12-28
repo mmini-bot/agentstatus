@@ -1,0 +1,20 @@
+[Unit]
+Description=agentstatus per-host supervisor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agentstatus supervise --config-dir /etc/agentstatus/agents --runtime-dir /run/agentstatus
+Restart=on-failure
+RestartSec=2s
+# Keep endpoint processes alive across a supervisor restart; they are adopted
+# through their PID files when the supervisor starts again.
+KillMode=process
+RuntimeDirectory=agentstatus
+RuntimeDirectoryMode=0700
+# Keep PID files, sockets, registrations and persisted snapshots across
+# supervisor restarts so surviving endpoints are re-adopted.
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

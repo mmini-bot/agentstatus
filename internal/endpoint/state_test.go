@@ -126,6 +126,7 @@ func TestStoreUnknownSampleDoesNotMarkGone(t *testing.T) {
 	now := start
 	store := NewStore(Config{AgentID: "agent-unknown", Now: func() time.Time { return now }})
 	store.SetProcess(4242, "start-1", start)
+	store.ObserveProcess(ProcessObservationAlive, "start-1", start)
 	store.Heartbeat(Heartbeat{At: start, State: ReportedBusy, LastOutputAt: start, LastCPUChangeAt: start})
 	if snap := store.Snapshot(); snap.Availability.Effective != StateBusy {
 		t.Fatalf("initial state = %q, want busy", snap.Availability.Effective)
@@ -170,6 +171,7 @@ func TestPIDReuseDetectionWithFabricatedStartTime(t *testing.T) {
 	nowVar := now
 	store := NewStore(Config{AgentID: "agent-reuse", Now: func() time.Time { return nowVar }})
 	store.SetProcess(4242, "123456789", now)
+	store.ObserveProcess(ProcessObservationAlive, "123456789", now)
 	store.Heartbeat(Heartbeat{At: now, State: ReportedBusy, LastOutputAt: now, LastCPUChangeAt: now})
 	if snap := store.Snapshot(); snap.Availability.Effective != StateBusy {
 		t.Fatalf("before reuse: got %q, want busy", snap.Availability.Effective)
@@ -234,6 +236,7 @@ func TestAvailableIsNotTerminalWhenSilenceExceedsHangAfter(t *testing.T) {
 		Now:       func() time.Time { return now },
 	})
 	store.SetProcess(88, "start-88", start)
+	store.ObserveProcess(ProcessObservationAlive, "start-88", start)
 	store.Heartbeat(Heartbeat{At: start, State: ReportedIdle, LastOutputAt: start, LastCPUChangeAt: start})
 	if snap := store.Snapshot(); snap.Availability.Effective != StateAvailable {
 		t.Fatalf("initial idle state = %q, want available", snap.Availability.Effective)
@@ -266,6 +269,7 @@ func TestStoreTransitionsStaleAndGoneFreeze(t *testing.T) {
 	v0 := store.Version()
 
 	store.SetProcess(4242, "start-1", start)
+	store.ObserveProcess(ProcessObservationAlive, "start-1", start)
 	store.SetRuntimeInfo(Runtime{Harness: "generic-wrapper", HarnessVersion: "0.1.0", Host: "host-1"})
 	snap = store.Snapshot()
 	if snap.Availability.Effective != StateUnknown || snap.Availability.Process != ProcessRunning {
@@ -365,6 +369,7 @@ func TestStoreStalledAfterHangAfterWithFreshHeartbeat(t *testing.T) {
 		Now:        func() time.Time { return now },
 	})
 	store.SetProcess(55, "start-55", start)
+	store.ObserveProcess(ProcessObservationAlive, "start-55", start)
 	store.Heartbeat(Heartbeat{At: start, State: ReportedBusy, LastOutputAt: start, LastCPUChangeAt: start})
 	now = start.Add(2 * time.Minute)
 	store.Heartbeat(Heartbeat{
@@ -384,6 +389,7 @@ func TestStoreFilteredSnapshotAtLevels(t *testing.T) {
 	now := start
 	store := NewStore(Config{AgentID: "agent-f", Now: func() time.Time { return now }})
 	store.SetProcess(1234, "s", start)
+	store.ObserveProcess(ProcessObservationAlive, "s", start)
 	store.Heartbeat(Heartbeat{At: start, State: ReportedBusy, LastOutputAt: start, LastCPUChangeAt: start})
 
 	for level, wantKeys := range map[policy.Level][]string{

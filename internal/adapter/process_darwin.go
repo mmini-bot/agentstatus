@@ -17,6 +17,12 @@ import (
 // standard library exposes no proc_pidinfo wrapper. lstart supplies the
 // start-time token and time supplies accumulated CPU time; rss is reported in
 // KiB. The command is run with LC_ALL=C so the formats stay stable.
+//
+// Known limitation: ps lstart has one-second resolution, so a PID reused by a
+// second process started within the same wall-clock second could share the
+// same token. The planned higher-resolution implementation matching design
+// section 7.1 is to call proc_pidinfo(PROC_PIDTBSDINFO) and build the token
+// from pbi_start_tvsec and pbi_start_tvusec (microsecond resolution).
 
 const darwinPSCommandTimeout = 2 * time.Second
 

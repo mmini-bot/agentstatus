@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentstatus.supervisor</string>
+  <!-- Keep the default short runtime directory (/tmp/agentstatus-<uid>):
+       macOS Unix socket paths (sun_path) are limited to 104 bytes, so do not
+       pass a long --runtime-dir such as one under TMPDIR. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/agentstatus</string>
+    <string>supervise</string>
+    <string>--config-dir</string>
+    <string>/usr/local/etc/agentstatus/agents</string>
+    <string>--port-range</string>
+    <string>20000-20050</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/tmp/agentstatus-supervisor.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/agentstatus-supervisor.err</string>
+</dict>
+</plist>

@@ -25,6 +25,7 @@ func testStore(agentID string) *endpoint.Store {
 	now := time.Now().UTC().Truncate(time.Second)
 	store := endpoint.NewStore(endpoint.Config{AgentID: agentID})
 	store.SetProcess(4242, "start-1", now)
+	store.ObserveProcess(endpoint.ProcessObservationAlive, "start-1", now)
 	store.SetRuntimeInfo(endpoint.Runtime{
 		Harness:        "generic-wrapper",
 		HarnessVersion: "0.1.0",

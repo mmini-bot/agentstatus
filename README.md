@@ -5,27 +5,35 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M1 local wrapper slice implemented.** The design is in
-[`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md); supervisor, adapter
-protocol, redaction and roster backends are later milestones.
+Status: **M2 supervisor and adapter protocol implemented.** The design is in
+[`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md). Redaction, the
+sensitive block, roster backends, subscriptions and TLS are later milestones.
 
 ## Shape of the design
 
 - Every agent gets its own endpoint process, which is an MCP server.
   There is no central registry and no default aggregation.
 - Access is decided by permission level, not by network segment. Five levels
-  run from `none` (server info only) to `holder` (sensitive block). The policy
-  layer is a small provider interface with a static-token backend for a single
-  host and a roster-backed backend for a fleet.
-- Adapters report status over a local Unix socket. A generic wrapper
-  (`agentstatus run -- <command>`) works with any harness that has no adapter.
-- Redaction rejects a whole field rather than masking it.
+  run from `none` (server info only) to `holder` (sensitive block). M2 grants
+  levels 0 through 3 (`runtime`); level 4 is not granted until M3.
+- Adapters report status over a local Unix socket using a line-delimited JSON
+  protocol. A generic wrapper (`agentstatus run -- <command>`) works with any
+  harness that has no adapter.
+- One supervisor per host starts, restarts and retires endpoint processes. It
+  never reads or aggregates status, and endpoints keep running if the
+  supervisor stops.
 
-Milestones, open questions and their recorded answers are in the design
-document. This repository currently implements M1: the local wrapper slice.
-Subscriptions are M5 and are not advertised or accepted in M1.
+The subcommands are:
 
-## M1 quickstart
+```sh
+agentstatus run [flags] -- <command> [args...]   # generic wrapper / adapter client
+agentstatus serve [flags]                        # standalone per-agent endpoint
+agentstatus supervise [flags]                    # per-host supervisor
+agentstatus register --agent-id <id> --pid <pid> # dynamic registration client
+agentstatus token new [flags]                    # static token generator
+```
+
+## Build
 
 The pinned MCP SDK is vendored under `vendor/`, so the build works offline with
 no module cache:
@@ -34,11 +42,13 @@ no module cache:
 GOTOOLCHAIN=go1.26.12 GOPROXY=off CGO_ENABLED=0 go build -mod=vendor -o bin/agentstatus ./cmd/agentstatus
 ```
 
+## Quickstart: single command, embedded endpoint (M1)
+
 Create a static token for one agent. The token is printed once to stderr; the
 JSON entry (which stores only its SHA-256 hash) goes to stdout:
 
 ```sh
-./bin/agentstatus token new --name local-dev --level 2 --agent agent-demo > token.json
+./bin/agentstatus token new --name local-dev --level 3 --agent agent-demo > token.json
 ```
 
 Run a command with an embedded endpoint and point an MCP client at the printed
@@ -53,25 +63,237 @@ Configure any MCP Streamable HTTP client with that URL and the header
 `Authorization: Bearer <token>`. The server exposes the resource
 `status://self` and the tools `get_status` and `whoami`. HTTP is stateless: every
 request re-authenticates and re-authorizes, so token changes apply immediately
-within an open client session. The permission level decides what is returned.
-Without `--token-file`, every HTTP caller gets level 0: only MCP server
-information is available, and status resources and tools are refused. For a
-stdio client that starts the wrapper itself:
+within an open client session. The permission level decides what is returned:
+level 2 exposes progress, and level 3 adds the `runtime` block. Without a token
+file every HTTP caller gets level 0 (server information only). For a stdio
+client that starts the wrapper itself:
 
 ```sh
 ./bin/agentstatus run --stdio --agent-id agent-stdio -- sleep 300
 ```
 
-The generic wrapper reports `busy` while output or CPU activity is recent and
-otherwise `idle`; sustained silence while the process lives turns `available`
-into `stalled` after `hang_after`. Because the generic wrapper has no progress
-signal, it cannot tell a quiet daemon from a hung one: both report `stalled`
-after `hang_after`.
+## Quickstart: supervisor, serve and the adapter protocol
 
-After the child exits, the endpoint freezes the snapshot as `gone` and keeps
-answering for the retention period (24 hours by default; use
-`--retention 1s` for a short run). The wrapper exits with the child's exit
-status when the retention period ends or when interrupted.
+Create a config directory with one JSON file per static agent. A registration
+names the agent, harness, optional explicit loopback listen address (empty or
+`:0` allocates from the supervisor port range), policy file reference, and
+retention settings:
+
+```json
+{
+  "agent_id": "agent-demo",
+  "harness": "generic-wrapper",
+  "listen": "",
+  "token_file": "/home/me/token.json",
+  "retention": "24h",
+  "stale_after": "15s",
+  "lost_after": "60s",
+  "hang_after": "10m"
+}
+```
+
+Start the supervisor. It binds the owner-only control socket, allocates listen
+addresses, writes the local index file, and spawns one `agentstatus serve`
+process per registration in its own process group:
+
+```sh
+./bin/agentstatus supervise --config-dir ./agents --runtime-dir ./run --port-range 20000-20010
+```
+
+The index file `./run/index.json` maps agent IDs to endpoint addresses:
+
+```json
+{
+  "agent-demo": {
+    "agent_id": "agent-demo",
+    "address": "127.0.0.1:20000",
+    "listen": "127.0.0.1:20000",
+    "url": "http://127.0.0.1:20000/mcp",
+    "adapter_socket": "/abs/run/agents/agent-demo/adapter.sock",
+    "pid": 12345,
+    "status": "running"
+  }
+}
+```
+
+Dynamic registration uses the control socket, either through the CLI or a direct
+JSON line with `agent_id`, `agent_pid` and `agent_start` (the PID start-time
+token; `agentstatus register` resolves it from the OS if omitted):
+
+```sh
+./bin/agentstatus register --agent-id agent-dynamic --pid 23456 \
+  --control-socket ./run/control.sock --retention 24h
+```
+
+The response is one JSON line containing `ok`, `address`, `url` and
+`adapter_socket`. The control socket is mode 0600 and checks peer user id with
+`SO_PEERCRED` on Linux (LOCAL_PEERCRED on macOS with a documented fallback to
+connection liveness if LOCAL_PEERPID is unavailable).
+
+Run a generic wrapper as an adapter client for a supervised endpoint instead of
+embedding an endpoint:
+
+```sh
+# Talk directly to an existing endpoint adapter socket:
+./bin/agentstatus run --agent-id agent-demo \
+  --adapter-socket ./run/agents/agent-demo/adapter.sock -- sleep 300
+
+# Or register with a supervisor first and use the socket it returns:
+./bin/agentstatus run --agent-id agent-dynamic \
+  --register --supervisor-socket ./run/control.sock -- sleep 300
+```
+
+In both external modes `run` exits with the child's status as soon as the child
+exits; the endpoint owns the gone retention period. Without those flags `run`
+keeps its M1 behaviour and embeds its own endpoint.
+
+### `agentstatus serve`
+
+`serve` is the standalone endpoint process for one agent. It can be configured
+by a JSON config file generated by the supervisor (`--config path`) or by the
+same flags M1 already has (`--agent-id`, `--token-file`, `--http`, `--stdio`,
+`--stdio-level`, `--stale-after`, `--lost-after`, `--hang-after`, `--retention`,
+and so on), plus `--runtime-dir`, `--adapter-socket`, `--state-file`,
+`--pid-file`, `--status-socket` and `--attach`. It serves the same snapshot,
+field-level filtering, stateless Streamable HTTP on loopback, strict RFC 6750
+bearer parsing, fail-closed level 0 policy and MCP tools as M1, now with level 3
+runtime visibility and the M2 states:
+
+| Effective state | Condition |
+|---|---|
+| `available` | process alive, heartbeat fresh, adapter reports idle |
+| `busy` | process alive, heartbeat fresh, adapter reports busy, no hang |
+| `stalled` | process alive, heartbeat fresh, hang suspected |
+| `unresponsive` | process alive, adapter alive, heartbeat older than `lost` |
+| `unobserved` | process alive, adapter dead or disconnected |
+| `gone` | process does not exist or PID start time mismatch |
+| `unknown` | no adapter `hello` yet, no PID, or heartbeat stale but not lost |
+
+Rules are applied pessimistically. A stale heartbeat never yields `available`
+or `busy`; between `stale` and `lost` the state fails closed to `unknown` and
+`heartbeat_age_ms` is reported at level 2. When the adapter declared `progress`,
+busy with no progress change longer than `hang_after` (default 10 minutes) sets
+`hang_suspected` and reports `stalled`; the generic wrapper keeps its M1
+output/CPU inactivity signal. The runtime block reports `harness`,
+`harness_version`, `model`, `host`, `pid`, `started_at`, `rss_bytes`, and
+`exit_code`/`signal` when known. Level 4 is still not granted in M2.
+
+A stdio client attaches read-only to a running endpoint's state:
+
+```sh
+./bin/agentstatus serve --stdio --attach agent-demo --stdio-level 3 --runtime-dir ./run
+```
+
+The endpoint persists its last non-sensitive snapshot to the runtime directory
+(owner-only, at most every 5 seconds) and reloads it on start, so a restarted
+endpoint does not lose progress or runtime information. Sensitive data does not
+exist in M2 and is never written to disk. Once the agent is gone and the
+registration's retention period (default 24 hours) has passed, the endpoint
+exits; while it runs it keeps answering with the frozen `gone` snapshot.
+
+### Supervisor behaviour
+
+For each static or dynamic registration the supervisor allocates a listen
+address (configured port range or explicit address), creates the agent runtime
+directory and adapter socket, and spawns `agentstatus serve --config ...` in its
+own process group. If an endpoint exits unexpectedly it is restarted with
+exponential backoff: 1s doubling to 60s. After 10 failures within 10 minutes the
+registration is marked `failed` in the index with a reason and the supervisor
+logs why it gave up. An endpoint that exits normally (retention reached) is
+retired and its index entry and runtime directory are removed. If the
+supervisor itself stops or crashes, endpoints keep running; on restart the
+supervisor re-adopts them through the PID files in the runtime directory.
+
+All thresholds and backoff values have flags (see `agentstatus supervise --help`);
+the defaults match the design (`--restart-base 1s`, `--restart-max 60s`,
+`--failure-window 10m`, `--failure-threshold 10`).
+
+### Adapter socket protocol
+
+Adapters send one JSON object per line over the endpoint's adapter Unix socket
+(mode 0600, peer user id verified). The first message must be `hello`:
+
+```json
+{"type":"hello","adapter":"generic-wrapper","version":"0.3.0","signals":["heartbeat","process","runtime"],"agent_pid":41822,"agent_start":"..."}
+{"type":"heartbeat","seq":1,"state":"busy"}
+{"type":"progress","phase":"testing","step":14,"steps_total":20}
+{"type":"runtime","harness":"generic-wrapper","harness_version":"0.3.0","model":"example-model","host":"build-node-2","pid":41822,"started_at":"2026-12-27T09:02:11Z","rss_bytes":512000000}
+{"type":"summary","text":"short summary"}
+{"type":"work_items","items":["issue#123"]}
+{"type":"operator","operator":"on-call name"}
+```
+
+Rules:
+
+- `hello` must come first and declares the signals the adapter will send.
+  Allowed signals are `heartbeat` (required), `process`, `progress`, `runtime`,
+  `summary`, `work_items`, and `operator`.
+- Messages for undeclared signals are rejected. Unknown fields and invalid
+  types or values are rejected. Every string field has a length limit; the
+  summary text is capped at 2 KiB (`2048` bytes).
+- Each message gets a reply line: `{"ok":true}` or
+  `{"ok":false,"rejected":["field.path"],"reason":"..."}`. For example an
+  oversized summary is rejected with `rejected:["sensitive.conversation_summary"]`
+  and a reason. In M2 summary, work item and operator messages are validated and
+  discarded because the sensitive block and redaction arrive in M3.
+- The endpoint records the adapter's own PID from the kernel peer credentials
+  separately from the `agent_pid` announced in `hello`, so adapter death
+  (`unobserved` while the agent lives) and agent death (`gone`) stay distinct.
+- The client library in `internal/adapter` reconnects and sends `hello` again if
+  the endpoint restarts.
+
+### Runtime directory layout
+
+The default runtime directory is `$XDG_RUNTIME_DIR/agentstatus` on Linux,
+falling back to `os.TempDir()/agentstatus-<uid>` (typically
+`$TMPDIR/agentstatus-<uid>`) when `XDG_RUNTIME_DIR` is unset. On macOS it is
+`/tmp/agentstatus-<uid>`: `/tmp` is a short alias for `/private/tmp`, and
+`sockaddr_un.sun_path` is limited to 104 bytes on macOS. It and every agent
+directory are mode 0700; sockets, state, PID and index files are mode 0600:
+owner only.
+
+If `<runtime-dir>/agents/<agent-id>/adapter.sock` would exceed the platform
+Unix socket path limit (103 usable bytes on macOS, 107 on Linux), the agent
+directory component is shortened deterministically to the first 8 characters
+of the id, `~`, and the first 16 hex digits of `SHA-256(agent-id)`, trimmed
+further only if the runtime directory itself leaves less room. Short ids keep
+`<agent-id>` as the directory name. Since `~` is not allowed in a validated
+agent id, shortened directories cannot collide with regular agent-id
+directories; the full agent id remains in config, registration and identity
+files.
+
+```
+<runtime-dir>/
+  control.sock                 supervisor control socket (0600)
+  index.json                   local agent-id -> endpoint address index (0600)
+  agents/
+    <agent-id or shortened-agent-dir>/
+      config.json              generated serve config (0600)
+      registration.json        supervisor registration record (0600)
+      adapter.sock             adapter protocol socket (0600)
+      status.sock              local read-only snapshot socket for --attach (0600)
+      state.json               persisted non-sensitive snapshot/state (0600)
+      endpoint.pid             endpoint PID (0600)
+      endpoint.pid.start       endpoint PID start-time token (0600)
+      endpoint.log             endpoint stdout/stderr log (0600)
+```
+
+The index file is for local tooling only and is never served on the network.
+The control socket and adapter/status sockets check the peer user id and reject
+other users.
+
+## Init system files
+
+Example unit files are in `contrib/`:
+
+- `contrib/agentstatus-supervisor.service` (systemd)
+- `contrib/com.agentstatus.supervisor.plist` (launchd)
+
+They use `KillMode=process` / non-cascading stop semantics so endpoints keep
+running when the supervisor stops and are re-adopted when it starts again.
+On macOS the launchd plist relies on the default `/tmp/agentstatus-<uid>`
+runtime directory. Do not pass a long `--runtime-dir` (for example under
+`$TMPDIR`/`/var/folders/...`), because Unix socket paths are capped at 104 bytes.
 
 ## Licence
 

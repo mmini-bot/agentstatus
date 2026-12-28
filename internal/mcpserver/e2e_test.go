@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,21 @@ func TestMain(m *testing.M) {
 type lockedBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
+}
+
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	base := ""
+	if runtime.GOOS == "darwin" {
+		// macOS TMPDIR is long and Unix socket paths are limited to 104 bytes.
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "asmcp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func (l *lockedBuffer) Write(p []byte) (int, error) {
