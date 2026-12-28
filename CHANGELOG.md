@@ -23,6 +23,17 @@ changes require a new schema version (see `docs/schema-v1.md` and
   (`go test -run='^Fuzz'`); active mutation fuzzing with `-fuzztime` lives in a
   separate manual `workflow_dispatch` job.
 
+## 1.0.1
+
+- Security: subscriptions now record the node public key that authenticated the
+  request; re-authorization fails closed to level 0 when that key is missing, is
+  in revoked_keys, or is no longer the node's current key, so a key rotation or
+  revocation closes open subscriptions (ARCH-542).
+- Robustness: the public roster verifier no longer panics when used without
+  NewVerifier on a roster carrying credentials; HTTP request bodies have a read
+  timeout (default 10 s, configurable); CI runs the race detector over the
+  concurrent core.
+
 ## 1.0 (M6)
 
 - Schema version 1 and the adapter protocol are frozen: docs/schema-v1.md
