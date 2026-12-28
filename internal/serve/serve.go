@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ type Endpoint struct {
 	lockFile   *os.File
 
 	addr string
+	tls  bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -91,6 +93,10 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	if cfg.StdioOnly && cfg.IsRosterBackend() {
 		return nil, fmt.Errorf("roster backend cannot serve unauthenticated fixed-level stdio")
 	}
+	transport, err := prepareTransport(cfg)
+	if err != nil {
+		return nil, err
+	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -103,16 +109,6 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		return nil, err
 	}
 	_ = os.Chmod(layout.AgentDir, 0o700)
-	if !cfg.StdioOnly && cfg.IsRosterBackend() {
-		// Part A keeps loopback plain HTTP for the roster backend so its HTTP
-		// path can be exercised end to end. Part B must enforce TLS 1.3 on
-		// every roster listener (including loopback) and certificate pinning;
-		// non-loopback listeners are already refused here and below.
-		if _, err := mcpserver.ValidateLoopbackListenAddr(cfg.Listen); err != nil {
-			return nil, fmt.Errorf("roster backend requires TLS: non-loopback listeners are refused in this part: %w", err)
-		}
-	}
-
 	lockFile, err := acquireFileLock(layout.LockFile)
 	if err != nil {
 		return nil, fmt.Errorf("endpoint %s is already running: %w", cfg.AgentID, err)
@@ -229,6 +225,36 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		reloadPolicy = p.Reload
 	}
 
+	allowedAuthorities := cfg.ResolveAllowedAuthorities()
+	if host, port, err := splitListenHostPort(cfg.Listen); err == nil && host != "" {
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !ip.IsUnspecified() {
+			allowedAuthorities = append(allowedAuthorities, net.JoinHostPort(host, port))
+		}
+	}
+	if cfg.IsRosterBackend() {
+		if rp, ok := provider.(*policy.RosterProvider); ok {
+			snap, serr := rp.CurrentSnapshot()
+			if serr != nil {
+				if err := transport.authorizeRoster(cfg.AgentID, cfg.ResolveNodeID(), nil); err != nil {
+					releaseLock()
+					return nil, fmt.Errorf("%w: %v", err, serr)
+				}
+			} else {
+				if err := transport.authorizeRoster(cfg.AgentID, cfg.ResolveNodeID(), snap); err != nil {
+					releaseLock()
+					return nil, err
+				}
+				if node, ok := snap.NodeByID(cfg.ResolveNodeID()); ok && node.HasListen {
+					allowedAuthorities = append(allowedAuthorities, node.Listen)
+				}
+			}
+		} else if err := transport.authorizeRoster(cfg.AgentID, cfg.ResolveNodeID(), nil); err != nil {
+			releaseLock()
+			return nil, err
+		}
+	}
+
 	if cfg.Harness != "" {
 		store.SetRuntimeInfo(endpoint.Runtime{Harness: cfg.Harness})
 	}
@@ -248,12 +274,15 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		}
 	}
 	svc, err := mcpserver.New(mcpserver.Config{
-		AgentID:    cfg.AgentID,
-		Store:      store,
-		Policy:     provider,
-		Logger:     logger,
-		StdioLevel: stdioLevel,
-		MaxLevel:   policy.LevelHolder,
+		AgentID:          cfg.AgentID,
+		Store:            store,
+		Policy:           provider,
+		Logger:           logger,
+		StdioLevel:       stdioLevel,
+		MaxLevel:         policy.LevelHolder,
+		AllowNonLoopback: transport.allowNonLoopback,
+		AllowedHosts:     allowedAuthorities,
+		AllowedOrigins:   cfg.ResolveAllowedOrigins(),
 	})
 	if err != nil {
 		releaseLock()
@@ -273,30 +302,29 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		now:            time.Now,
 		startedAtFixed: startedAtFixed,
 		reloadPolicy:   reloadPolicy,
+		tls:            transport.tlsEnabled,
 	}
 	e.lastVer = store.Version()
 
 	if !cfg.StdioOnly {
-		normalized, err := mcpserver.ValidateLoopbackListenAddr(cfg.Listen)
+		ln, err := net.Listen("tcp", transport.normalizedListen)
 		if err != nil {
 			cancel()
 			svc.Close()
 			releaseLock()
-			return nil, err
+			return nil, fmt.Errorf("listening on %s: %w", transport.normalizedListen, err)
 		}
-		ln, err := net.Listen("tcp", normalized)
-		if err != nil {
-			cancel()
-			svc.Close()
-			releaseLock()
-			return nil, fmt.Errorf("listening on %s: %w", normalized, err)
+		if !transport.tlsEnabled {
+			if err := mcpserver.VerifyLoopbackListenerAddr(ln.Addr()); err != nil {
+				_ = ln.Close()
+				cancel()
+				svc.Close()
+				releaseLock()
+				return nil, err
+			}
 		}
-		if err := mcpserver.VerifyLoopbackListenerAddr(ln.Addr()); err != nil {
-			_ = ln.Close()
-			cancel()
-			svc.Close()
-			releaseLock()
-			return nil, err
+		if transport.tlsConfig != nil {
+			ln = tls.NewListener(ln, transport.tlsConfig)
 		}
 		e.httpLn = ln
 		e.addr = ln.Addr().String()
@@ -363,6 +391,9 @@ func persistedMatchesConfiguredIdentity(ps endpoint.PersistedState, configuredPI
 
 // Addr returns the bound HTTP address, or empty when HTTP is disabled.
 func (e *Endpoint) Addr() string { return e.addr }
+
+// TLSEnabled reports whether the endpoint serves HTTP over TLS.
+func (e *Endpoint) TLSEnabled() bool { return e.tls }
 
 // Store returns the underlying endpoint store (useful in tests).
 func (e *Endpoint) Store() *endpoint.Store { return e.store }

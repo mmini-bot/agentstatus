@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mmini-bot/agentstatus/internal/pinning"
 	"github.com/mmini-bot/agentstatus/internal/roster"
 	"github.com/mmini-bot/agentstatus/internal/vectors"
 )
@@ -443,8 +444,7 @@ func rosterPinCLI(args []string) int {
 	if err != nil {
 		return rosterFail(1, "invalid_cert", err.Error()).print()
 	}
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	fmt.Fprintln(os.Stdout, hex.EncodeToString(sum[:]))
+	fmt.Fprintln(os.Stdout, pinning.SPKISHA256(cert))
 	return 0
 }
 

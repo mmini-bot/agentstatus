@@ -5,10 +5,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
+	"github.com/mmini-bot/agentstatus/internal/pinning"
 	"github.com/mmini-bot/agentstatus/internal/policy"
 	"github.com/mmini-bot/agentstatus/internal/roster"
 )
@@ -31,7 +32,7 @@ func serveSyntheticKey(t *testing.T, label string) (ed25519.PrivateKey, ed25519.
 	return kp.Private, kp.Public
 }
 
-func writeServeRosterFixture(t *testing.T, dir string) (rosterPath, anchorPath string, nodeCPriv ed25519.PrivateKey) {
+func writeServeRosterFixture(t *testing.T, dir string, pins ...string) (rosterPath, anchorPath string, nodeCPriv ed25519.PrivateKey) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	nb := now.Add(-24 * time.Hour)
@@ -49,7 +50,7 @@ func writeServeRosterFixture(t *testing.T, dir string) (rosterPath, anchorPath s
 			KID: roster.KeyID(coordPub), Key: roster.PublicKeyText(coordPub),
 		}},
 		Nodes: []roster.Node{
-			{ID: "node-a", Key: roster.PublicKeyText(nodeAPub), Roles: []string{"agent-host"}, Listen: "node-a.example.net:8443", HasListen: true, TLSSPKISHA256: []string{}},
+			{ID: "node-a", Key: roster.PublicKeyText(nodeAPub), Roles: []string{"agent-host"}, Listen: "node-a.example.net:8443", HasListen: true, TLSSPKISHA256: append([]string(nil), pins...)},
 			{ID: "node-b", Key: roster.PublicKeyText(nodeBPub), Roles: []string{"operator"}, TLSSPKISHA256: []string{}},
 			{ID: "node-c", Key: roster.PublicKeyText(nodeCPub), Roles: []string{}, TLSSPKISHA256: []string{}},
 		},
@@ -105,8 +106,10 @@ func TestServeRosterBackendRefusesNonLoopbackAndBadConfig(t *testing.T) {
 	}
 
 	// Role mapped to level 4 is a fatal bad_config at startup.
+	certPath, keyPath, _ := writeServeSyntheticCert(t, dir, "badcfg")
 	badCfg := Config{
 		AgentID: "agent-build", Listen: "127.0.0.1:0", RuntimeDir: filepath.Join(dir, "run2"),
+		TLSCertFile: certPath, TLSKeyFile: keyPath,
 		Policy: &PolicyRef{
 			Backend: "roster", RosterFile: rosterPath, AnchorFile: anchorPath, NodeID: "node-a",
 			RoleBaseline: map[string]int{"operator": 4},
@@ -123,12 +126,15 @@ func TestServeRosterBackendRefusesNonLoopbackAndBadConfig(t *testing.T) {
 
 func TestServeRosterBackendStartsAndUsesHeader(t *testing.T) {
 	dir := t.TempDir()
-	rosterPath, anchorPath, nodeCPriv := writeServeRosterFixture(t, dir)
+	certPath, keyPath, pin := writeServeSyntheticCert(t, dir, "serve")
+	rosterPath, anchorPath, nodeCPriv := writeServeRosterFixture(t, dir, pin)
 	cfgPath := filepath.Join(dir, "config.json")
 	runtimeDir := shortRuntimeDir(t)
 	cfgJSON := fmt.Sprintf(`{
   "agent_id": "agent-build",
   "listen": "127.0.0.1:0",
+  "tls_cert_file": %q,
+  "tls_key_file": %q,
   "runtime_dir": %q,
   "policy": {
     "backend": "roster",
@@ -140,7 +146,7 @@ func TestServeRosterBackendStartsAndUsesHeader(t *testing.T) {
     "skew": "60s",
     "nonce_per_node_capacity": 16
   }
-}`, runtimeDir, rosterPath, anchorPath)
+}`, certPath, keyPath, runtimeDir, rosterPath, anchorPath)
 	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +163,9 @@ func TestServeRosterBackendStartsAndUsesHeader(t *testing.T) {
 	if cfg.ResolveRosterSkew().Std() != 60*time.Second {
 		t.Fatalf("roster skew = %v", cfg.ResolveRosterSkew().Std())
 	}
+	if cfg.TLSCertFile != certPath || cfg.TLSKeyFile != keyPath {
+		t.Fatalf("TLS config = %q, %q", cfg.TLSCertFile, cfg.TLSKeyFile)
+	}
 	if err := cfg.DefaultConfig(); err != nil {
 		t.Fatal(err)
 	}
@@ -166,9 +175,15 @@ func TestServeRosterBackendStartsAndUsesHeader(t *testing.T) {
 	}
 	defer func() { ep.Stop(); _ = ep.Wait() }()
 
+	tlsCfg, err := pinning.BuildTLSConfig([]string{pin}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+
 	// Missing header is refused with missing_auth and no body.
-	req, _ := http.NewRequest(http.MethodGet, "http://"+ep.Addr()+"/mcp", nil)
-	resp, err := http.DefaultClient.Do(req)
+	req, _ := http.NewRequest(http.MethodGet, "https://"+ep.Addr()+"/mcp", nil)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,9 +205,9 @@ func TestServeRosterBackendStartsAndUsesHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, _ = http.NewRequest(http.MethodGet, "http://"+ep.Addr()+"/mcp", nil)
+	req, _ = http.NewRequest(http.MethodGet, "https://"+ep.Addr()+"/mcp", nil)
 	req.Header.Set("AgentStatus-Auth", hdr)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +220,8 @@ func TestServeRosterBackendStartsAndUsesHeader(t *testing.T) {
 
 func TestServeRosterStdioAndAttachRejected(t *testing.T) {
 	dir := t.TempDir()
-	rosterPath, anchorPath, _ := writeServeRosterFixture(t, dir)
+	certPath, keyPath, pin := writeServeSyntheticCert(t, dir, "stdio")
+	rosterPath, anchorPath, _ := writeServeRosterFixture(t, dir, pin)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	stdioCfg := Config{
 		AgentID: "agent-build", Listen: "127.0.0.1:0", RuntimeDir: filepath.Join(dir, "run"),
@@ -223,6 +239,7 @@ func TestServeRosterStdioAndAttachRejected(t *testing.T) {
 	runtimeDir := shortRuntimeDir(t)
 	httpCfg := Config{
 		AgentID: "agent-build", Listen: "127.0.0.1:0", RuntimeDir: runtimeDir,
+		TLSCertFile: certPath, TLSKeyFile: keyPath,
 		Policy: &PolicyRef{
 			Backend: "roster", RosterFile: rosterPath, AnchorFile: anchorPath, NodeID: "node-a",
 		},
@@ -241,10 +258,12 @@ func TestServeRosterStdioAndAttachRejected(t *testing.T) {
 
 func TestServeRosterOptionsStarRequiresAuthAndTargetChecks(t *testing.T) {
 	dir := t.TempDir()
-	rosterPath, anchorPath, nodeCPriv := writeServeRosterFixture(t, dir)
+	certPath, keyPath, pin := writeServeSyntheticCert(t, dir, "options")
+	rosterPath, anchorPath, nodeCPriv := writeServeRosterFixture(t, dir, pin)
 	runtimeDir := shortRuntimeDir(t)
 	cfg := Config{
 		AgentID: "agent-build", Listen: "127.0.0.1:0", RuntimeDir: runtimeDir,
+		TLSCertFile: certPath, TLSKeyFile: keyPath,
 		Policy: &PolicyRef{
 			Backend: "roster", RosterFile: rosterPath, AnchorFile: anchorPath, NodeID: "node-a",
 		},
@@ -255,10 +274,14 @@ func TestServeRosterOptionsStarRequiresAuthAndTargetChecks(t *testing.T) {
 	}
 	defer func() { ep.Stop(); _ = ep.Wait() }()
 	addr := ep.Addr()
+	tlsCfg, err := pinning.BuildTLSConfig([]string{pin}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	send := func(extra string) *http.Response {
 		t.Helper()
-		conn, err := net.Dial("tcp", addr)
+		conn, err := tls.Dial("tcp", addr, tlsCfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -300,7 +323,8 @@ func TestServeRosterOptionsStarRequiresAuthAndTargetChecks(t *testing.T) {
 
 func TestServeStaticAttachCannotCrossToRosterRestart(t *testing.T) {
 	dir := t.TempDir()
-	rosterPath, anchorPath, _ := writeServeRosterFixture(t, dir)
+	certPath, keyPath, pin := writeServeSyntheticCert(t, dir, "cross")
+	rosterPath, anchorPath, _ := writeServeRosterFixture(t, dir, pin)
 	runtimeDir := shortRuntimeDir(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	const agentID = "agent-attach-cross"
@@ -327,10 +351,12 @@ func TestServeStaticAttachCannotCrossToRosterRestart(t *testing.T) {
 	}
 
 	rosterEp, err := Start(context.Background(), Config{
-		AgentID:    agentID,
-		Listen:     "127.0.0.1:0",
-		RuntimeDir: runtimeDir,
-		Harness:    "roster-harness",
+		AgentID:     agentID,
+		Listen:      "127.0.0.1:0",
+		RuntimeDir:  runtimeDir,
+		TLSCertFile: certPath,
+		TLSKeyFile:  keyPath,
+		Harness:     "roster-harness",
 		Policy: &PolicyRef{
 			Backend: "roster", RosterFile: rosterPath, AnchorFile: anchorPath, NodeID: "node-a",
 		},

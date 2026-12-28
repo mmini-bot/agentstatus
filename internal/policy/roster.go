@@ -417,6 +417,17 @@ func (p *RosterProvider) MaxBodyBytes() int {
 	return p.bodyLimit
 }
 
+// CurrentSnapshot returns the current usable roster snapshot after freshness
+// and fork checks. It returns an error when no usable snapshot is available.
+// Callers can use it as a roster-aware pinning.SnapshotSource.
+func (p *RosterProvider) CurrentSnapshot() (*roster.Snapshot, error) {
+	snap, aerr := p.validSnapshot()
+	if aerr != nil {
+		return nil, roster.NewError(aerr.code, aerr.detail)
+	}
+	return snap, nil
+}
+
 // ExpectedAudience returns the expected audience string <agent_id>@<host>
 // built from the current roster, or the empty string when it cannot be built.
 func (p *RosterProvider) ExpectedAudience() string {

@@ -129,7 +129,7 @@ func (s *Supervisor) indexEntryLocked(st *agentState) IndexEntry {
 		AgentID:       st.reg.AgentID,
 		Address:       addr,
 		Listen:        addr,
-		URL:           "http://" + addr + "/mcp",
+		URL:           endpointURL(st.reg, addr),
 		AdapterSocket: st.layout.AdapterSocket,
 		PID:           st.pid,
 		Status:        st.status,
@@ -166,6 +166,12 @@ func (s *Supervisor) defaultRegistration(reg *Registration) {
 	if reg.TokenFile == "" && reg.Policy == nil && s.opts.TokenFile != "" {
 		reg.TokenFile = s.opts.TokenFile
 	}
+	if strings.TrimSpace(reg.TLSCertFile) == "" && strings.TrimSpace(s.opts.TLSCertFile) != "" {
+		reg.TLSCertFile = s.opts.TLSCertFile
+	}
+	if strings.TrimSpace(reg.TLSKeyFile) == "" && strings.TrimSpace(s.opts.TLSKeyFile) != "" {
+		reg.TLSKeyFile = s.opts.TLSKeyFile
+	}
 	if reg.CreatedAt.IsZero() {
 		reg.CreatedAt = s.now().UTC()
 	}
@@ -173,22 +179,26 @@ func (s *Supervisor) defaultRegistration(reg *Registration) {
 
 func (s *Supervisor) buildServeConfig(reg Registration, layout serve.Layout, addr string) serve.Config {
 	return serve.Config{
-		AgentID:       reg.AgentID,
-		Harness:       reg.Harness,
-		Listen:        addr,
-		TokenFile:     reg.TokenFile,
-		Policy:        reg.Policy,
-		Retention:     reg.Retention,
-		StaleAfter:    reg.StaleAfter,
-		LostAfter:     reg.LostAfter,
-		HangAfter:     reg.HangAfter,
-		AdapterSocket: layout.AdapterSocket,
-		RuntimeDir:    s.opts.RuntimeDir,
-		StateFile:     layout.StateFile,
-		PidFile:       layout.PidFile,
-		StatusSocket:  layout.StatusSocket,
-		AgentPID:      reg.AgentPID,
-		AgentStart:    reg.AgentStart,
+		AgentID:        reg.AgentID,
+		Harness:        reg.Harness,
+		Listen:         addr,
+		TLSCertFile:    reg.TLSCertFile,
+		TLSKeyFile:     reg.TLSKeyFile,
+		AllowedHosts:   append([]string(nil), reg.AllowedHosts...),
+		AllowedOrigins: append([]string(nil), reg.AllowedOrigins...),
+		TokenFile:      reg.TokenFile,
+		Policy:         reg.Policy,
+		Retention:      reg.Retention,
+		StaleAfter:     reg.StaleAfter,
+		LostAfter:      reg.LostAfter,
+		HangAfter:      reg.HangAfter,
+		AdapterSocket:  layout.AdapterSocket,
+		RuntimeDir:     s.opts.RuntimeDir,
+		StateFile:      layout.StateFile,
+		PidFile:        layout.PidFile,
+		StatusSocket:   layout.StatusSocket,
+		AgentPID:       reg.AgentPID,
+		AgentStart:     reg.AgentStart,
 	}
 }
 
@@ -505,6 +515,10 @@ func sameEndpointConfig(a, b Registration) bool {
 	return a.AgentID == b.AgentID &&
 		a.Harness == b.Harness &&
 		a.Listen == b.Listen &&
+		a.TLSCertFile == b.TLSCertFile &&
+		a.TLSKeyFile == b.TLSKeyFile &&
+		reflect.DeepEqual(a.AllowedHosts, b.AllowedHosts) &&
+		reflect.DeepEqual(a.AllowedOrigins, b.AllowedOrigins) &&
 		a.TokenFile == b.TokenFile &&
 		reflect.DeepEqual(a.Policy, b.Policy) &&
 		a.Retention == b.Retention &&
@@ -545,7 +559,7 @@ func (s *Supervisor) initFreshState(reg Registration, layout serve.Layout) (*age
 		s.mu.Unlock()
 		return nil, errors.New("agent already registered")
 	}
-	addr, err := s.allocateListenLocked(reg.Listen)
+	addr, err := s.allocateListenLocked(reg.Listen, registrationTLSConfigured(reg))
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -581,7 +595,19 @@ func portIsZero(addr string) bool {
 	return err == nil && n == 0
 }
 
-func (s *Supervisor) allocateListenLocked(requested string) (string, error) {
+func registrationTLSConfigured(reg Registration) bool {
+	return strings.TrimSpace(reg.TLSCertFile) != "" || strings.TrimSpace(reg.TLSKeyFile) != ""
+}
+
+func endpointURL(reg Registration, addr string) string {
+	scheme := "http"
+	if registrationTLSConfigured(reg) {
+		scheme = "https"
+	}
+	return scheme + "://" + addr + "/mcp"
+}
+
+func (s *Supervisor) allocateListenLocked(requested string, tlsConfigured bool) (string, error) {
 	// Parse an explicit listen address, if any, and keep only its host.
 	host := s.opts.ListenHost
 	if strings.TrimSpace(requested) != "" {
@@ -599,7 +625,13 @@ func (s *Supervisor) allocateListenLocked(requested string) (string, error) {
 			host = "127.0.0.1"
 		}
 		if n != 0 {
-			normalized, err := mcpserver.ValidateLoopbackListenAddr(net.JoinHostPort(host, strconv.Itoa(n)))
+			var normalized string
+			var err error
+			if tlsConfigured {
+				normalized, err = serve.NormalizeTLSListenAddr(net.JoinHostPort(host, strconv.Itoa(n)))
+			} else {
+				normalized, err = mcpserver.ValidateLoopbackListenAddr(net.JoinHostPort(host, strconv.Itoa(n)))
+			}
 			if err != nil {
 				return "", err
 			}
@@ -626,6 +658,15 @@ func (s *Supervisor) allocateListenLocked(requested string) (string, error) {
 				s.nextPort = s.opts.PortMin
 			}
 			addr := net.JoinHostPort(host, strconv.Itoa(p))
+			var err error
+			if tlsConfigured {
+				addr, err = serve.NormalizeTLSListenAddr(addr)
+			} else {
+				addr, err = mcpserver.ValidateLoopbackListenAddr(addr)
+			}
+			if err != nil {
+				return "", err
+			}
 			if s.addressInUseLocked(addr) {
 				continue
 			}
@@ -649,8 +690,10 @@ func (s *Supervisor) allocateListenLocked(requested string) (string, error) {
 		if s.addressInUseLocked(addr) {
 			continue
 		}
-		if err := mcpserver.VerifyLoopbackListenerAddr(&net.TCPAddr{IP: net.ParseIP(host), Port: port}); err != nil {
-			return "", err
+		if !tlsConfigured {
+			if err := mcpserver.VerifyLoopbackListenerAddr(&net.TCPAddr{IP: net.ParseIP(host), Port: port}); err != nil {
+				return "", err
+			}
 		}
 		return addr, nil
 	}
@@ -739,18 +782,22 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 		return RegisterResponse{OK: false, Reason: "agent process is not alive or start time does not match"}
 	}
 	reg := Registration{
-		AgentID:    req.AgentID,
-		Harness:    req.Harness,
-		Listen:     req.Listen,
-		TokenFile:  req.TokenFile,
-		Policy:     req.Policy,
-		Retention:  req.Retention,
-		StaleAfter: req.StaleAfter,
-		LostAfter:  req.LostAfter,
-		HangAfter:  req.HangAfter,
-		AgentPID:   req.AgentPID,
-		AgentStart: req.AgentStart,
-		Dynamic:    true,
+		AgentID:        req.AgentID,
+		Harness:        req.Harness,
+		Listen:         req.Listen,
+		TLSCertFile:    req.TLSCertFile,
+		TLSKeyFile:     req.TLSKeyFile,
+		AllowedHosts:   append([]string(nil), req.AllowedHosts...),
+		AllowedOrigins: append([]string(nil), req.AllowedOrigins...),
+		TokenFile:      req.TokenFile,
+		Policy:         req.Policy,
+		Retention:      req.Retention,
+		StaleAfter:     req.StaleAfter,
+		LostAfter:      req.LostAfter,
+		HangAfter:      req.HangAfter,
+		AgentPID:       req.AgentPID,
+		AgentStart:     req.AgentStart,
+		Dynamic:        true,
 	}
 	s.defaultRegistration(&reg)
 
@@ -823,7 +870,7 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 			OK:            true,
 			AgentID:       reg.AgentID,
 			Address:       addr,
-			URL:           "http://" + addr + "/mcp",
+			URL:           endpointURL(reg, addr),
 			AdapterSocket: layout.AdapterSocket,
 		}
 	}

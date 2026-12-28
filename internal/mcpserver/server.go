@@ -52,6 +52,19 @@ type Config struct {
 	// LevelHolder (4); the embedded M1 wrapper sets it to LevelProgress (2)
 	// explicitly to keep its original ceiling.
 	MaxLevel policy.Level
+	// AllowNonLoopback permits requests over a TLS listener bound to a
+	// non-loopback address. It is false by default so the embedded M1
+	// transport and plain HTTP listeners remain loopback-only.
+	AllowNonLoopback bool
+	// AllowedHosts lists explicit external endpoint authorities (host or
+	// host:port) accepted in Host and Origin headers when AllowNonLoopback is
+	// true. Unrelated external authorities are refused.
+	AllowedHosts []string
+	// AllowedAuthorities is an alias for AllowedHosts.
+	AllowedAuthorities []string
+	// AllowedOrigins lists explicit external origin URLs accepted in the
+	// Origin header when AllowNonLoopback is true.
+	AllowedOrigins []string
 }
 
 type authInfo struct {
@@ -76,6 +89,18 @@ func authInfoFromContext(ctx context.Context) authInfo {
 	return authInfo{level: policy.LevelNone}
 }
 
+type endpointAuthority struct {
+	scheme string
+	host   string
+	port   string
+}
+
+type allowedOrigin struct {
+	scheme string
+	host   string
+	port   string
+}
+
 // Service owns the MCP server and its stateless HTTP transport.
 type Service struct {
 	cfg      Config
@@ -83,6 +108,9 @@ type Service struct {
 	maxLevel policy.Level
 	server   *mcp.Server
 	http     *mcp.StreamableHTTPHandler
+
+	allowedHosts   []endpointAuthority
+	allowedOrigins []allowedOrigin
 }
 
 // New builds the MCP service. M1 exposes a stateless Streamable HTTP server:
@@ -103,10 +131,18 @@ func New(cfg Config) (*Service, error) {
 	if !maxLevel.Valid() {
 		return nil, fmt.Errorf("mcpserver: invalid max level %d", int(maxLevel))
 	}
+	authorities := append([]string(nil), cfg.AllowedHosts...)
+	authorities = append(authorities, cfg.AllowedAuthorities...)
 	s := &Service{
-		cfg:      cfg,
-		logger:   logger,
-		maxLevel: maxLevel,
+		cfg:          cfg,
+		logger:       logger,
+		maxLevel:     maxLevel,
+		allowedHosts: parseEndpointAuthorities(authorities),
+	}
+	for _, raw := range cfg.AllowedOrigins {
+		if o, ok := parseAllowedOrigin(raw); ok {
+			s.allowedOrigins = append(s.allowedOrigins, o)
+		}
 	}
 	s.server = mcp.NewServer(&mcp.Implementation{
 		Name:    "agentstatus",
@@ -146,8 +182,9 @@ func New(cfg Config) (*Service, error) {
 	s.http = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return s.server
 	}, &mcp.StreamableHTTPOptions{
-		Logger:    logger,
-		Stateless: true,
+		Logger:                     logger,
+		Stateless:                  true,
+		DisableLocalhostProtection: true,
 	})
 	return s, nil
 }
@@ -324,16 +361,25 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
-		if err := VerifyLoopbackListenerAddr(addr); err != nil {
-			http.Error(w, "forbidden: non-loopback listener", http.StatusForbidden)
+		if !s.cfg.AllowNonLoopback {
+			if err := VerifyLoopbackListenerAddr(addr); err != nil {
+				http.Error(w, "forbidden: non-loopback listener", http.StatusForbidden)
+				return
+			}
+		} else if _, ok := addr.(*net.TCPAddr); !ok {
+			http.Error(w, "forbidden: invalid listener address", http.StatusForbidden)
 			return
 		}
 	}
-	if !validHostHeader(r.Host) {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if !s.validHostHeaderForScheme(r.Host, scheme) {
 		http.Error(w, "forbidden: invalid Host header", http.StatusForbidden)
 		return
 	}
-	if !validOriginHeader(r.Header.Values("Origin")) {
+	if !s.validOriginHeader(r.Header.Values("Origin")) {
 		http.Error(w, "forbidden: invalid Origin header", http.StatusForbidden)
 		return
 	}
@@ -511,6 +557,36 @@ func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, cap
 }
 
 func validHostHeader(hostport string) bool {
+	return validHostHeaderMode(hostport, false)
+}
+
+func (s *Service) validHostHeader(hostport string) bool {
+	return s.validHostHeaderForScheme(hostport, "https")
+}
+
+func (s *Service) validHostHeaderForScheme(hostport, scheme string) bool {
+	host, port, ok := splitAuthority(hostport)
+	if !ok {
+		return false
+	}
+	if isLoopbackHost(host) {
+		return true
+	}
+	if !s.cfg.AllowNonLoopback {
+		return false
+	}
+	if !validExternalHost(host) {
+		return false
+	}
+	for _, a := range s.allowedHosts {
+		if authorityMatches(a, host, port, scheme) {
+			return true
+		}
+	}
+	return false
+}
+
+func validHostHeaderMode(hostport string, _ bool) bool {
 	host, ok := splitHost(hostport)
 	if !ok {
 		return false
@@ -551,33 +627,284 @@ func isLoopbackHost(host string) bool {
 }
 
 func validOriginHeader(origins []string) bool {
+	return validOriginHeaderMode(origins, false)
+}
+
+func (s *Service) validOriginHeader(origins []string) bool {
 	if len(origins) == 0 {
 		return true
 	}
 	if len(origins) != 1 {
 		return false
 	}
-	origin := strings.TrimSpace(origins[0])
-	if origin == "" || strings.EqualFold(origin, "null") {
+	u, ok := parseOriginURL(origins[0])
+	if !ok {
 		return false
 	}
-	u, err := url.Parse(origin)
-	if err != nil {
+	if isLoopbackHost(u.Hostname()) {
+		return true
+	}
+	if !s.cfg.AllowNonLoopback {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if !validExternalHost(u.Hostname()) {
 		return false
 	}
-	if u.User != nil {
+	host := normalizeAuthorityHost(u.Hostname())
+	port := u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	for _, o := range s.allowedOrigins {
+		if originMatchesAllowed(o, host, port, scheme) {
+			return true
+		}
+	}
+	for _, a := range s.allowedHosts {
+		if authorityMatchesOrigin(a, host, port, scheme) {
+			return true
+		}
+	}
+	return false
+}
+
+func validOriginHeaderMode(origins []string, _ bool) bool {
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
 		return false
 	}
-	if u.Path != "" && u.Path != "/" {
-		return false
-	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	u, ok := parseOriginURL(origins[0])
+	if !ok {
 		return false
 	}
 	return isLoopbackHost(u.Hostname())
+}
+
+func parseOriginURL(raw string) (*url.URL, bool) {
+	origin := strings.TrimSpace(raw)
+	if origin == "" || strings.EqualFold(origin, "null") {
+		return nil, false
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return nil, false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, false
+	}
+	if u.User != nil {
+		return nil, false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return nil, false
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, false
+	}
+	return u, true
+}
+
+func splitAuthority(hostport string) (string, string, bool) {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return "", "", false
+	}
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		if host == "" {
+			return "", "", false
+		}
+		return normalizeAuthorityHost(host), port, true
+	}
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		host := h[1 : len(h)-1]
+		if host == "" {
+			return "", "", false
+		}
+		return normalizeAuthorityHost(host), "", true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return normalizeAuthorityHost(h), "", true
+	}
+	if !strings.Contains(h, ":") {
+		return normalizeAuthorityHost(h), "", true
+	}
+	return "", "", false
+}
+
+func normalizeAuthorityHost(host string) string {
+	h := strings.TrimSpace(strings.ToLower(host))
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "."), "[")
+	h = strings.TrimSuffix(h, "]")
+	return h
+}
+
+func parseEndpointAuthorities(entries []string) []endpointAuthority {
+	out := make([]endpointAuthority, 0, len(entries))
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "://") {
+			u, err := url.Parse(entry)
+			if err != nil || u.Host == "" || u.Hostname() == "" {
+				continue
+			}
+			scheme := strings.ToLower(u.Scheme)
+			if scheme != "http" && scheme != "https" {
+				continue
+			}
+			host := normalizeAuthorityHost(u.Hostname())
+			if !validExternalHost(host) && !isLoopbackHost(host) {
+				continue
+			}
+			out = append(out, endpointAuthority{scheme: scheme, host: host, port: u.Port()})
+			continue
+		}
+		host, port, ok := splitAuthority(entry)
+		if !ok || (!validExternalHost(host) && !isLoopbackHost(host)) {
+			continue
+		}
+		out = append(out, endpointAuthority{host: host, port: port})
+	}
+	return out
+}
+
+func parseAllowedOrigin(raw string) (allowedOrigin, bool) {
+	u, ok := parseOriginURL(raw)
+	if !ok {
+		return allowedOrigin{}, false
+	}
+	host := normalizeAuthorityHost(u.Hostname())
+	if !validExternalHost(host) && !isLoopbackHost(host) {
+		return allowedOrigin{}, false
+	}
+	return allowedOrigin{scheme: strings.ToLower(u.Scheme), host: host, port: u.Port()}, true
+}
+
+func defaultPort(scheme string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "http":
+		return "80", true
+	case "https":
+		return "443", true
+	}
+	return "", false
+}
+
+func effectivePort(port, scheme string) (string, bool) {
+	p := strings.TrimSpace(port)
+	if p == "" {
+		return defaultPort(scheme)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
+}
+
+func authorityMatches(a endpointAuthority, host, port, scheme string) bool {
+	if a.host != normalizeAuthorityHost(host) {
+		return false
+	}
+	reqPort, ok := effectivePort(port, scheme)
+	if !ok {
+		return false
+	}
+	allowedScheme := a.scheme
+	if allowedScheme == "" {
+		allowedScheme = scheme
+	}
+	allowedPort, ok := effectivePort(a.port, allowedScheme)
+	if !ok {
+		return false
+	}
+	return reqPort == allowedPort
+}
+
+func authorityMatchesOrigin(a endpointAuthority, host, port, scheme string) bool {
+	if a.host != normalizeAuthorityHost(host) {
+		return false
+	}
+	allowedScheme := a.scheme
+	if allowedScheme == "" {
+		allowedScheme = "https"
+	}
+	if allowedScheme != strings.ToLower(scheme) {
+		return false
+	}
+	reqPort, ok := effectivePort(port, scheme)
+	if !ok {
+		return false
+	}
+	allowedPort, ok := effectivePort(a.port, allowedScheme)
+	if !ok {
+		return false
+	}
+	return reqPort == allowedPort
+}
+
+func originMatchesAllowed(o allowedOrigin, host, port, scheme string) bool {
+	if o.scheme != strings.ToLower(scheme) || o.host != normalizeAuthorityHost(host) {
+		return false
+	}
+	reqPort, ok := effectivePort(port, scheme)
+	if !ok {
+		return false
+	}
+	allowedPort, ok := effectivePort(o.port, o.scheme)
+	if !ok {
+		return false
+	}
+	return reqPort == allowedPort
+}
+
+func authorityInList(list []endpointAuthority, host, port string) bool {
+	host = normalizeAuthorityHost(host)
+	for _, a := range list {
+		if authorityMatches(a, host, port, "https") {
+			return true
+		}
+	}
+	return false
+}
+
+// validExternalHost accepts a DNS name or IP literal for a TLS listener on a
+// non-loopback address. It rejects control characters, whitespace and other
+// malformed host values.
+func validExternalHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return true
+	}
+	for _, label := range strings.Split(h, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateLoopbackListenAddr validates that addr is a loopback listen address

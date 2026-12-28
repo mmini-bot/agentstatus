@@ -402,9 +402,9 @@ func TestSupervisorRestartBackoffAndFailureMark(t *testing.T) {
 	if !strings.Contains(e.Reason, "failures") {
 		t.Errorf("failure reason = %q", e.Reason)
 	}
-	if !strings.Contains(logBuf.String(), "registration failed") {
-		t.Errorf("supervisor log missing failure reason:\n%s", logBuf.String())
-	}
+	waitUntil(t, 2*time.Second, "supervisor log has the failure reason", func() bool {
+		return strings.Contains(logBuf.String(), "registration failed")
+	})
 	time.Sleep(150 * time.Millisecond)
 	data, err := os.ReadFile(failLog)
 	if err != nil {

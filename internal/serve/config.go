@@ -148,6 +148,11 @@ type Config struct {
 	Harness string `json:"harness,omitempty"`
 
 	Listen               string         `json:"listen,omitempty"`
+	TLSCertFile          string         `json:"tls_cert_file,omitempty"`
+	TLSKeyFile           string         `json:"tls_key_file,omitempty"`
+	AllowedHosts         []string       `json:"allowed_hosts,omitempty"`
+	AllowedAuthorities   []string       `json:"allowed_authorities,omitempty"`
+	AllowedOrigins       []string       `json:"allowed_origins,omitempty"`
 	TokenFile            string         `json:"token_file,omitempty"`
 	Policy               *PolicyRef     `json:"policy,omitempty"`
 	RosterFile           string         `json:"roster_file,omitempty"`
@@ -192,6 +197,52 @@ type Config struct {
 	Redaction *RedactionConfig `json:"redaction,omitempty"`
 }
 
+// UnmarshalJSON accepts the documented TLS field names and common aliases for
+// registration files.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type alias Config
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*c = Config(a)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.TLSCertFile) == "" {
+		for _, key := range []string{"cert_file", "certificate_file", "tls_cert"} {
+			if v, ok := raw[key]; ok {
+				var s string
+				if err := json.Unmarshal(v, &s); err == nil {
+					c.TLSCertFile = s
+					break
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(c.TLSKeyFile) == "" {
+		for _, key := range []string{"key_file", "private_key_file", "tls_key"} {
+			if v, ok := raw[key]; ok {
+				var s string
+				if err := json.Unmarshal(v, &s); err == nil {
+					c.TLSKeyFile = s
+					break
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// TLSConfigured reports whether a TLS certificate or key file is configured.
+func (c *Config) TLSConfigured() bool {
+	if c == nil {
+		return false
+	}
+	return strings.TrimSpace(c.TLSCertFile) != "" || strings.TrimSpace(c.TLSKeyFile) != ""
+}
+
 // RedactionConfig is the JSON-configurable subset of redaction settings.
 // Zero values select the defaults.
 type RedactionConfig struct {
@@ -223,6 +274,26 @@ func (c *Config) BuildRedactor() (*redact.Redactor, error) {
 		rc.OperatorPatterns = append([]string(nil), c.Redaction.OperatorPatterns...)
 	}
 	return redact.New(rc)
+}
+
+// ResolveAllowedAuthorities returns the configured external endpoint
+// authorities accepted for Host and Origin validation.
+func (c *Config) ResolveAllowedAuthorities() []string {
+	if c == nil {
+		return nil
+	}
+	out := make([]string, 0, len(c.AllowedHosts)+len(c.AllowedAuthorities))
+	out = append(out, c.AllowedHosts...)
+	out = append(out, c.AllowedAuthorities...)
+	return out
+}
+
+// ResolveAllowedOrigins returns explicitly configured external Origin URLs.
+func (c *Config) ResolveAllowedOrigins() []string {
+	if c == nil {
+		return nil
+	}
+	return append([]string(nil), c.AllowedOrigins...)
 }
 
 // ResolveTokenFile returns the configured static token file path.
@@ -502,6 +573,14 @@ func shortenedAgentDirName(runtimeDir, agentID string) string {
 func (c *Config) DefaultConfig() error {
 	if err := ValidateAgentID(c.AgentID); err != nil {
 		return err
+	}
+	if c.TLSConfigured() {
+		if strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "" {
+			return errors.New("TLS configuration requires both a certificate file and a private key file")
+		}
+		if strings.TrimSpace(c.Listen) == "" {
+			return errors.New("TLS is configured but no listen address is set")
+		}
 	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:0"

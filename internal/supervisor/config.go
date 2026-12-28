@@ -22,8 +22,12 @@ type Registration struct {
 	Harness string `json:"harness,omitempty"`
 	Listen  string `json:"listen,omitempty"`
 
-	TokenFile string           `json:"token_file,omitempty"`
-	Policy    *serve.PolicyRef `json:"policy,omitempty"`
+	TLSCertFile    string           `json:"tls_cert_file,omitempty"`
+	TLSKeyFile     string           `json:"tls_key_file,omitempty"`
+	AllowedHosts   []string         `json:"allowed_hosts,omitempty"`
+	AllowedOrigins []string         `json:"allowed_origins,omitempty"`
+	TokenFile      string           `json:"token_file,omitempty"`
+	Policy         *serve.PolicyRef `json:"policy,omitempty"`
 
 	Retention  serve.Duration `json:"retention,omitempty"`
 	StaleAfter serve.Duration `json:"stale_after,omitempty"`
@@ -46,12 +50,14 @@ func (r *Registration) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	aliases := map[string][]string{
-		"listen":      {"listen_address", "http", "address"},
-		"harness":     {"harness_kind"},
-		"agent_pid":   {"pid"},
-		"agent_start": {"start", "pid_start", "pid_start_time", "start_time"},
-		"policy":      {"policy_backend"},
-		"token_file":  {"tokens"},
+		"listen":        {"listen_address", "http", "address"},
+		"harness":       {"harness_kind"},
+		"agent_pid":     {"pid"},
+		"agent_start":   {"start", "pid_start", "pid_start_time", "start_time"},
+		"policy":        {"policy_backend"},
+		"token_file":    {"tokens"},
+		"tls_cert_file": {"cert_file", "certificate_file", "tls_cert"},
+		"tls_key_file":  {"key_file", "private_key_file", "tls_key"},
 	}
 	for canonical, alts := range aliases {
 		if _, ok := raw[canonical]; ok {
@@ -80,17 +86,21 @@ func (r *Registration) UnmarshalJSON(data []byte) error {
 // RegisterRequest is the JSON request accepted on the supervisor control
 // socket and sent by `agentstatus register`.
 type RegisterRequest struct {
-	AgentID    string           `json:"agent_id"`
-	AgentPID   int              `json:"agent_pid"`
-	AgentStart string           `json:"agent_start,omitempty"`
-	Harness    string           `json:"harness,omitempty"`
-	Listen     string           `json:"listen,omitempty"`
-	TokenFile  string           `json:"token_file,omitempty"`
-	Policy     *serve.PolicyRef `json:"policy,omitempty"`
-	Retention  serve.Duration   `json:"retention,omitempty"`
-	StaleAfter serve.Duration   `json:"stale_after,omitempty"`
-	LostAfter  serve.Duration   `json:"lost_after,omitempty"`
-	HangAfter  serve.Duration   `json:"hang_after,omitempty"`
+	AgentID        string           `json:"agent_id"`
+	AgentPID       int              `json:"agent_pid"`
+	AgentStart     string           `json:"agent_start,omitempty"`
+	Harness        string           `json:"harness,omitempty"`
+	Listen         string           `json:"listen,omitempty"`
+	TLSCertFile    string           `json:"tls_cert_file,omitempty"`
+	TLSKeyFile     string           `json:"tls_key_file,omitempty"`
+	AllowedHosts   []string         `json:"allowed_hosts,omitempty"`
+	AllowedOrigins []string         `json:"allowed_origins,omitempty"`
+	TokenFile      string           `json:"token_file,omitempty"`
+	Policy         *serve.PolicyRef `json:"policy,omitempty"`
+	Retention      serve.Duration   `json:"retention,omitempty"`
+	StaleAfter     serve.Duration   `json:"stale_after,omitempty"`
+	LostAfter      serve.Duration   `json:"lost_after,omitempty"`
+	HangAfter      serve.Duration   `json:"hang_after,omitempty"`
 }
 
 // UnmarshalJSON accepts pid/start field aliases on direct control socket
@@ -101,11 +111,13 @@ func (r *RegisterRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	aliases := map[string][]string{
-		"agent_pid":   {"pid"},
-		"agent_start": {"start", "pid_start", "pid_start_time", "start_time"},
-		"harness":     {"harness_kind"},
-		"listen":      {"listen_address", "http", "address"},
-		"policy":      {"policy_backend"},
+		"agent_pid":     {"pid"},
+		"agent_start":   {"start", "pid_start", "pid_start_time", "start_time"},
+		"harness":       {"harness_kind"},
+		"listen":        {"listen_address", "http", "address"},
+		"policy":        {"policy_backend"},
+		"tls_cert_file": {"cert_file", "certificate_file", "tls_cert"},
+		"tls_key_file":  {"key_file", "private_key_file", "tls_key"},
 	}
 	for canonical, alts := range aliases {
 		if _, ok := raw[canonical]; ok {
@@ -162,11 +174,13 @@ type Options struct {
 	PortMin       int
 	PortMax       int
 
-	Retention  serve.Duration
-	StaleAfter serve.Duration
-	LostAfter  serve.Duration
-	HangAfter  serve.Duration
-	TokenFile  string
+	Retention   serve.Duration
+	StaleAfter  serve.Duration
+	LostAfter   serve.Duration
+	HangAfter   serve.Duration
+	TokenFile   string
+	TLSCertFile string
+	TLSKeyFile  string
 
 	ServeBinary string
 	ServeArgs   []string
