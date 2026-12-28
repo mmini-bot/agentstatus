@@ -31,77 +31,117 @@ const (
 
 // SigningKey is one coordinator signing key entry.
 type SigningKey struct {
+	// KID is the derived 16-character lowercase hex key id.
 	KID string
+	// Key is the public key in ed25519:<hex> form.
 	Key string
 }
 
 // Node is one node entry. HasListen distinguishes an absent listen member.
 type Node struct {
-	ID            string
-	Key           string
-	Roles         []string
-	Listen        string
-	HasListen     bool
+	// ID is the node identifier.
+	ID string
+	// Key is the node's request-signing public key in ed25519:<hex> form.
+	Key string
+	// Roles are the node's role labels.
+	Roles []string
+	// Listen is the node's listen host:port when HasListen is true.
+	Listen string
+	// HasListen reports whether the listen member is present.
+	HasListen bool
+	// TLSSPKISHA256 lists the node's allowed leaf certificate SPKI pins.
 	TLSSPKISHA256 []string
 }
 
 // Agent is one agent entry.
 type Agent struct {
-	ID      string
-	Node    string
+	// ID is the agent identifier.
+	ID string
+	// Node is the id of the owning node.
+	Node string
+	// Holders lists the named holder node ids.
 	Holders []string
 }
 
 // Credential is one scoped credential entry.
 type Credential struct {
-	ID        string
-	Node      string
-	Scope     string
-	Agents    []string
+	// ID is the credential identifier.
+	ID string
+	// Node is the id of the node holding the credential.
+	Node string
+	// Scope is the scope name mapped by the verifier's local scope table.
+	Scope string
+	// Agents lists the agent ids in the credential's scope.
+	Agents []string
+	// HolderFor lists the agents for which the credential may grant level 4.
 	HolderFor []string
+	// NotBefore is the start of the credential validity window.
 	NotBefore time.Time
-	NotAfter  time.Time
+	// NotAfter is the exclusive end of the credential validity window.
+	NotAfter time.Time
 }
 
 // RevokedKey is one revoked key entry.
 type RevokedKey struct {
+	// Key is the revoked public key in ed25519:<hex> form.
 	Key string
+	// Seq is the first roster sequence that carried the revocation.
 	Seq int64
 }
 
 // RevokedCredential is one revoked credential id entry.
 type RevokedCredential struct {
-	ID  string
+	// ID is the revoked credential identifier.
+	ID string
+	// Seq is the first roster sequence that carried the revocation.
 	Seq int64
 }
 
 // Signature is one coordinator signature entry.
 type Signature struct {
+	// KID is the signing key id.
 	KID string
+	// Sig is the 128-character lowercase hex Ed25519 signature.
 	Sig string
 }
 
 // Roster is the in-memory roster document model.
 type Roster struct {
-	Version            int64
-	Seq                int64
-	IssuedAt           time.Time
-	NotBefore          time.Time
-	NotAfter           time.Time
-	Threshold          int64
-	SigningKeys        []SigningKey
-	Nodes              []Node
-	Agents             []Agent
-	Credentials        []Credential
-	RevokedKeys        []RevokedKey
+	// Version is the roster format version, always 1.
+	Version int64
+	// Seq is the roster sequence number.
+	Seq int64
+	// IssuedAt is when the coordinator produced the roster.
+	IssuedAt time.Time
+	// NotBefore is the start of the roster validity window.
+	NotBefore time.Time
+	// NotAfter is the exclusive end of the roster validity window.
+	NotAfter time.Time
+	// Threshold is the number of coordinator signatures required.
+	Threshold int64
+	// SigningKeys is the sorted coordinator signing key set.
+	SigningKeys []SigningKey
+	// Nodes is the sorted list of nodes.
+	Nodes []Node
+	// Agents is the sorted list of agents.
+	Agents []Agent
+	// Credentials is the sorted list of active scoped credentials.
+	Credentials []Credential
+	// RevokedKeys is the sorted list of revoked keys.
+	RevokedKeys []RevokedKey
+	// RevokedCredentials is the sorted list of revoked credential ids.
 	RevokedCredentials []RevokedCredential
-	Signatures         []Signature
+	// Signatures is the sorted list of coordinator signatures.
+	Signatures []Signature
 }
 
 // Anchor is local trusted coordinator configuration.
 type Anchor struct {
-	Version     int64
-	Threshold   int64
+	// Version is the anchor format version, always 1.
+	Version int64
+	// Threshold is the number of coordinator signatures required.
+	Threshold int64
+	// SigningKeys is the sorted trusted coordinator signing key set.
 	SigningKeys []SigningKey
 }
 
@@ -1473,6 +1513,12 @@ func encodeRoster(r *Roster, includeSignatures bool) ([]byte, error) {
 // signatures.
 func CanonicalRosterBytes(r *Roster) ([]byte, error) {
 	return encodeRoster(r, true)
+}
+
+// EncodeRoster renders the canonical roster encoding. When includeSignatures
+// is false the signatures member is omitted, matching the roster signing body.
+func EncodeRoster(r *Roster, includeSignatures bool) ([]byte, error) {
+	return encodeRoster(r, includeSignatures)
 }
 
 // RosterSigningBytes returns the exact bytes passed to Ed25519 for a roster:

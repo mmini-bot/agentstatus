@@ -1,0 +1,82 @@
+[
+  {
+    "agent_id": "agent-build",
+    "node": "node-a",
+    "address": "node-a.example.net:8443",
+    "audience": "agent-build@node-a.example.net",
+    "reachable": true,
+    "error": null,
+    "level": 2,
+    "credential": "cred-read-1",
+    "credential_not_after": "2027-01-24T09:00:00Z",
+    "status": {
+      "agent_id": "agent-build",
+      "availability": {
+        "effective": "busy",
+        "hang_suspected": false,
+        "heartbeat_age_ms": 1800,
+        "process": "running",
+        "since": "2026-12-27T10:02:03Z"
+      },
+      "level": "progress",
+      "progress": {
+        "last_progress_age_ms": 1200,
+        "phase": "testing",
+        "step": 14,
+        "steps_total": 20
+      },
+      "schema": 1,
+      "withheld": [
+        "sensitive.conversation_summary"
+      ]
+    }
+  },
+  {
+    "agent_id": "agent-docs",
+    "node": "node-a",
+    "address": "node-a.example.net:8443",
+    "audience": "agent-docs@node-a.example.net",
+    "reachable": true,
+    "error": null,
+    "level": 1,
+    "credential": "cred-observe-1",
+    "credential_not_after": "2027-01-24T09:00:00Z",
+    "status": {
+      "agent_id": "agent-docs",
+      "availability": {
+        "effective": "available",
+        "process": "running",
+        "since": "2026-12-27T08:15:40Z"
+      },
+      "level": "presence",
+      "schema": 1,
+      "withheld": [
+        "sensitive.conversation_summary"
+      ]
+    }
+  },
+  {
+    "agent_id": "agent-ci",
+    "node": "node-c",
+    "address": "node-c.example.net:8443",
+    "audience": "agent-ci@node-c.example.net",
+    "reachable": false,
+    "error": "auth:credential_expired",
+    "level": 0,
+    "credential": "cred-expired",
+    "credential_not_after": null,
+    "status": null
+  },
+  {
+    "agent_id": "agent-old",
+    "node": "node-d",
+    "address": "node-d.example.net:8443",
+    "audience": "agent-old@node-d.example.net",
+    "reachable": false,
+    "error": "unreachable",
+    "level": null,
+    "credential": null,
+    "credential_not_after": null,
+    "status": null
+  }
+]

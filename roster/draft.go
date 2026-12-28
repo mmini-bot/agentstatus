@@ -9,31 +9,47 @@ import (
 // DraftRevokedKey is a revoked key entry in a draft. Seq nil means pending
 // (the seq of the next signed roster).
 type DraftRevokedKey struct {
+	// Key is the revoked public key in ed25519:<hex> form.
 	Key string
+	// Seq is the revocation sequence, or nil when pending.
 	Seq *int64
 }
 
 // DraftRevokedCredential is a revoked credential entry in a draft. Seq nil
 // means pending.
 type DraftRevokedCredential struct {
-	ID  string
+	// ID is the revoked credential identifier.
+	ID string
+	// Seq is the revocation sequence, or nil when pending.
 	Seq *int64
 }
 
 // Draft is an unsigned roster draft per section 7.1. Seq, issued_at,
 // not_before and not_after are optional, and revocation seqs may be pending.
 type Draft struct {
-	Version            int64
-	Seq                *int64
-	IssuedAt           *time.Time
-	NotBefore          *time.Time
-	NotAfter           *time.Time
-	Threshold          int64
-	SigningKeys        []SigningKey
-	Nodes              []Node
-	Agents             []Agent
-	Credentials        []Credential
-	RevokedKeys        []DraftRevokedKey
+	// Version is the draft format version, always 1.
+	Version int64
+	// Seq is the optional sequence number to use when signing.
+	Seq *int64
+	// IssuedAt is the optional issue time to use when signing.
+	IssuedAt *time.Time
+	// NotBefore is the optional validity start to use when signing.
+	NotBefore *time.Time
+	// NotAfter is the optional validity end to use when signing.
+	NotAfter *time.Time
+	// Threshold is the number of coordinator signatures required.
+	Threshold int64
+	// SigningKeys is the coordinator signing key set.
+	SigningKeys []SigningKey
+	// Nodes is the list of nodes.
+	Nodes []Node
+	// Agents is the list of agents.
+	Agents []Agent
+	// Credentials is the list of active scoped credentials.
+	Credentials []Credential
+	// RevokedKeys is the list of revoked keys.
+	RevokedKeys []DraftRevokedKey
+	// RevokedCredentials is the list of revoked credential ids.
 	RevokedCredentials []DraftRevokedCredential
 
 	// PendingCredentialNotBefore marks credentials whose not_before was not

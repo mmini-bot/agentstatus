@@ -1,0 +1,5 @@
+AGENT        NODE    LVL  STATE      SINCE                 HB_AGE  PHASE    STEP   HANG  NOTE
+agent-build  node-a  2    busy       2026-12-27T10:02:03Z  1.8s    testing  14/20  no    -
+agent-docs   node-a  1    available  2026-12-27T08:15:40Z  -       -        -      -     -
+agent-ci     node-c  0    unknown    -                     -       -        -      -     auth:credential_expired
+agent-old    node-d  -    unknown    -                     -       -        -      -     unreachable

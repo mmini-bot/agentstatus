@@ -1,17 +1,12 @@
-// Package pinning implements TLS certificate pinning for roster-backed
-// clients. Pins are the lowercase hex SHA-256 digest of the DER
-// SubjectPublicKeyInfo of the server's leaf certificate, as defined by
-// section 6 of the roster specification.
+// Package pinning is a compatibility wrapper around the public rosterauth
+// pinning helpers for code and tests kept inside the internal tree. New code
+// should import github.com/mmini-bot/agentstatus/rosterauth directly.
 package pinning
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -20,65 +15,24 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mmini-bot/agentstatus/internal/roster"
+	"github.com/mmini-bot/agentstatus/roster"
+	"github.com/mmini-bot/agentstatus/rosterauth"
 )
 
-// SPKISHA256 returns the lowercase hex SHA-256 over the DER
-// SubjectPublicKeyInfo of cert. It returns the empty string for a nil
-// certificate.
-func SPKISHA256(cert *x509.Certificate) string {
-	if cert == nil {
-		return ""
-	}
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	return hex.EncodeToString(sum[:])
-}
+// SPKISHA256 returns the SPKI SHA-256 pin of cert.
+func SPKISHA256(cert *x509.Certificate) string { return rosterauth.SPKISHA256(cert) }
 
 // SPKISHA256Hex is an alias for SPKISHA256.
-func SPKISHA256Hex(cert *x509.Certificate) string {
-	return SPKISHA256(cert)
-}
+func SPKISHA256Hex(cert *x509.Certificate) string { return rosterauth.SPKISHA256Hex(cert) }
 
-// SPKISHA256FromPEM parses the first PEM certificate in data as the leaf and
-// returns its SPKI SHA-256 pin.
+// SPKISHA256FromPEM parses the first PEM certificate and returns its pin.
 func SPKISHA256FromPEM(data []byte) (string, error) {
-	block, _ := pem.Decode(data)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return "", errors.New("pinning: no PEM certificate found")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return "", fmt.Errorf("pinning: parsing certificate: %w", err)
-	}
-	return SPKISHA256(cert), nil
+	return rosterauth.SPKISHA256FromPEM(data)
 }
 
 // Target is the transport endpoint of the node that owns an agent, resolved
 // from a verified roster snapshot.
-type Target struct {
-	AgentID string
-	NodeID  string
-	Listen  string
-	// Host is the listen host exactly as written in the roster. IPv6 hosts
-	// keep their square brackets.
-	Host string
-	Port string
-	Pins []string
-
-	notBefore time.Time
-	issuedAt  time.Time
-	notAfter  time.Time
-}
-
-// ServerName returns the listen host suitable for tls.Config.ServerName. IPv6
-// brackets are removed.
-func (t Target) ServerName() string {
-	host := strings.TrimSpace(t.Host)
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	}
-	return host
-}
+type Target = rosterauth.Target
 
 // ValidateSnapshotAt checks that snap is present and inside its validity
 // window at now. It rejects nil, expired and not-yet-valid snapshots.
@@ -101,8 +55,7 @@ func ValidateSnapshotAt(snap *roster.Snapshot, now time.Time) error {
 }
 
 // ResolveAgentNode resolves the owning node of agentID from a verified roster
-// snapshot and returns its listen address and allowed TLS pins. It refuses
-// snapshots outside their validity window.
+// snapshot and returns its listen address and allowed TLS pins.
 func ResolveAgentNode(snap *roster.Snapshot, agentID string) (Target, error) {
 	return ResolveAgentNodeAt(snap, agentID, time.Now().UTC())
 }
@@ -134,9 +87,9 @@ func ResolveAgentNodeAt(snap *roster.Snapshot, agentID string, now time.Time) (T
 		Host:      host,
 		Port:      port,
 		Pins:      append([]string(nil), node.TLSSPKISHA256...),
-		notBefore: snap.NotBefore(),
-		issuedAt:  snap.IssuedAt(),
-		notAfter:  snap.NotAfter(),
+		NotBefore: snap.NotBefore(),
+		IssuedAt:  snap.IssuedAt(),
+		NotAfter:  snap.NotAfter(),
 	}, nil
 }
 
@@ -145,106 +98,27 @@ func ResolveAgent(snap *roster.Snapshot, agentID string) (Target, error) {
 	return ResolveAgentNode(snap, agentID)
 }
 
-// TLSConfig builds a TLS client configuration from this target. When the
-// target has pins, only a leaf certificate whose SPKI matches one of them is
-// accepted; chain, hostname and certificate-date validation are replaced by
-// the pin check. When the target lists no pins, standard certificate
-// validation is used against roots (nil selects the system roots) and the
-// listen host name.
-func (t Target) TLSConfig(roots *x509.CertPool) (*tls.Config, error) {
-	cfg, err := BuildTLSConfig(t.Pins, roots, t.ServerName())
-	if err != nil {
-		return nil, err
-	}
-	if !t.notAfter.IsZero() {
-		verify := cfg.VerifyConnection
-		cfg.VerifyConnection = func(state tls.ConnectionState) error {
-			now := time.Now().UTC()
-			if now.Before(t.notBefore) || t.issuedAt.After(now) {
-				return errors.New("pinning: roster snapshot is not yet valid")
-			}
-			if !now.Before(t.notAfter) {
-				return errors.New("pinning: roster snapshot has expired")
-			}
-			if verify != nil {
-				return verify(state)
-			}
-			return nil
-		}
-	}
-	return cfg, nil
-}
-
-// BuildTLSConfig builds a TLS 1.3 minimum client configuration.
-//
-// When pins is non-empty the leaf certificate's SPKI SHA-256 is checked on
-// every connection against the allowed pins, with no trust on first use and
-// no fallback to chain or hostname validation. When pins is empty, standard
-// certificate validation is performed against roots (nil uses the system
-// roots) and serverName. Session resumption is disabled so every connection
-// performs the certificate check again.
+// BuildTLSConfig builds a TLS 1.3 minimum client configuration with pinning
+// or standard validation.
 func BuildTLSConfig(pins []string, roots *x509.CertPool, serverName string) (*tls.Config, error) {
-	cfg := &tls.Config{
-		MinVersion:             tls.VersionTLS13,
-		ClientSessionCache:     nil,
-		SessionTicketsDisabled: true,
-	}
-	if name := normalizeServerName(serverName); name != "" {
-		cfg.ServerName = name
-	}
-	if len(pins) == 0 {
-		if normalizeServerName(serverName) == "" {
-			return nil, errors.New("pinning: listen host name is required for standard certificate validation")
-		}
-		cfg.RootCAs = roots
-		return cfg, nil
-	}
-	allowed := make([][sha256.Size]byte, 0, len(pins))
-	for _, raw := range pins {
-		pin := strings.ToLower(strings.TrimSpace(raw))
-		decoded, err := hex.DecodeString(pin)
-		if err != nil || len(decoded) != sha256.Size {
-			return nil, fmt.Errorf("pinning: invalid pin %q", raw)
-		}
-		var sum [sha256.Size]byte
-		copy(sum[:], decoded)
-		allowed = append(allowed, sum)
-	}
-	// Pinning replaces chain, hostname and certificate-date validation.
-	cfg.InsecureSkipVerify = true
-	cfg.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.PeerCertificates) == 0 {
-			return errors.New("pinning: server presented no certificate")
-		}
-		got := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
-		for _, want := range allowed {
-			if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
-				return nil
-			}
-		}
-		return errors.New("pinning: server certificate SPKI does not match an allowed pin")
-	}
-	return cfg, nil
+	return rosterauth.BuildTLSConfig(pins, roots, serverName)
 }
 
 // ClientTLSConfig is an alias for BuildTLSConfig.
 func ClientTLSConfig(pins []string, roots *x509.CertPool, serverName string) (*tls.Config, error) {
-	return BuildTLSConfig(pins, roots, serverName)
+	return rosterauth.ClientTLSConfig(pins, roots, serverName)
 }
 
 // PinnedTLSConfig is an alias for BuildTLSConfig.
 func PinnedTLSConfig(pins []string, roots *x509.CertPool, serverName string) (*tls.Config, error) {
-	return BuildTLSConfig(pins, roots, serverName)
+	return rosterauth.PinnedTLSConfig(pins, roots, serverName)
 }
 
-// SnapshotSource returns the current verified roster snapshot. It must be
-// safe to call on every new connection and should reject when no usable
-// snapshot is available.
+// SnapshotSource returns the current verified roster snapshot.
 type SnapshotSource func() (*roster.Snapshot, error)
 
 // RosterDialer dials the current owner of an agent using the current usable
-// roster snapshot. Each new connection re-reads the snapshot, checks its
-// validity window, re-resolves the target and re-checks the current pins.
+// roster snapshot.
 type RosterDialer struct {
 	AgentID string
 	Source  SnapshotSource
@@ -284,15 +158,13 @@ func (d *RosterDialer) sourceTarget(now time.Time) (Target, error) {
 	return ResolveAgentNodeAt(snap, d.AgentID, now)
 }
 
-// Target returns the current target resolved from the current usable
-// snapshot.
+// Target returns the current target resolved from the current usable snapshot.
 func (d *RosterDialer) Target() (Target, error) {
 	return d.sourceTarget(d.now())
 }
 
 // TLSConfig returns a fresh TLS configuration built from the current usable
-// snapshot. Callers that reuse a configuration across connections should use
-// DialContext or RosterTLSConfig instead.
+// snapshot.
 func (d *RosterDialer) TLSConfig() (*tls.Config, error) {
 	target, err := d.Target()
 	if err != nil {
@@ -329,8 +201,6 @@ func (d *RosterDialer) Dial(network, addr string) (net.Conn, error) {
 
 // RosterTLSConfig returns a TLS configuration whose VerifyConnection hook
 // re-reads and validates the current usable snapshot on every new handshake.
-// The ServerName is taken from the snapshot at construction; use RosterDialer
-// or RosterClient when the listen authority itself may change.
 func RosterTLSConfig(agentID string, source SnapshotSource, roots *x509.CertPool) (*tls.Config, error) {
 	d, err := NewRosterDialer(agentID, source, roots)
 	if err != nil {
@@ -359,7 +229,7 @@ func RosterTLSConfig(agentID string, source SnapshotSource, roots *x509.CertPool
 		}
 		leaf := state.PeerCertificates[0]
 		if len(target.Pins) > 0 {
-			return verifyLeafPin(leaf, target.Pins)
+			return rosterauth.VerifyLeafPin(leaf, target.Pins)
 		}
 		name := normalizeServerName(target.ServerName())
 		if name == "" {
@@ -388,10 +258,7 @@ func RosterTLSConfig(agentID string, source SnapshotSource, roots *x509.CertPool
 	return cfg, nil
 }
 
-// RosterClient is a roster-aware HTTP client configuration. It resolves the
-// current usable snapshot before each request and replaces its cached
-// transport whenever the roster binding changes, closing idle connections so
-// new requests dial and verify the current target.
+// RosterClient is a roster-aware HTTP client configuration.
 type RosterClient struct {
 	dialer    *RosterDialer
 	mu        sync.Mutex
@@ -483,31 +350,6 @@ func (c *RosterClient) CloseIdleConnections() {
 	if c.transport != nil {
 		c.transport.CloseIdleConnections()
 	}
-}
-
-func verifyLeafPin(leaf *x509.Certificate, pins []string) error {
-	if leaf == nil {
-		return errors.New("pinning: server presented no certificate")
-	}
-	got := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	valid := 0
-	for _, raw := range pins {
-		pin := strings.ToLower(strings.TrimSpace(raw))
-		decoded, err := hex.DecodeString(pin)
-		if err != nil || len(decoded) != sha256.Size {
-			return fmt.Errorf("pinning: invalid pin %q", raw)
-		}
-		var sum [sha256.Size]byte
-		copy(sum[:], decoded)
-		valid++
-		if subtle.ConstantTimeCompare(got[:], sum[:]) == 1 {
-			return nil
-		}
-	}
-	if valid > 0 {
-		return errors.New("pinning: server certificate SPKI does not match an allowed pin")
-	}
-	return errors.New("pinning: no pins configured for pin verification")
 }
 
 func sameListenAddress(a, b string) bool {

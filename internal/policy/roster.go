@@ -15,7 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mmini-bot/agentstatus/internal/roster"
+	"github.com/mmini-bot/agentstatus/roster"
+	"github.com/mmini-bot/agentstatus/rosterauth"
 )
 
 // authError is the unexported typed error returned by the roster provider for
@@ -976,7 +977,7 @@ func (p *RosterProvider) Authenticate(ctx context.Context, r *Request) (Principa
 	if p.bodyLimit > 0 && r.BodySize > p.bodyLimit {
 		return Principal{}, p.makeAuthError("body_too_large", http.StatusRequestEntityTooLarge, 0, "request body exceeds limit")
 	}
-	in := roster.RequestInput{
+	in := rosterauth.RequestInput{
 		Method:     r.Method,
 		Path:       r.Path,
 		Query:      r.Query,
@@ -987,7 +988,7 @@ func (p *RosterProvider) Authenticate(ctx context.Context, r *Request) (Principa
 		Nonce:      parsed.nonce,
 		BodyDigest: r.BodyHash,
 	}
-	signingBytes, err := roster.RequestSigningBytes(in)
+	signingBytes, err := rosterauth.RequestSigningBytes(in)
 	if err != nil {
 		return Principal{}, p.makeAuthError("malformed_request", http.StatusUnauthorized, 0, "request cannot be signed")
 	}

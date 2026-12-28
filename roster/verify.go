@@ -307,6 +307,20 @@ func (s *Snapshot) RevokedCredential(id string) (RevokedCredential, bool) {
 	return RevokedCredential{}, false
 }
 
+// NodePins returns a copy of the TLS SPKI pins for nodeID. ok is false when
+// the node is not in the roster.
+func (s *Snapshot) NodePins(nodeID string) ([]string, bool) {
+	if s == nil {
+		return nil, false
+	}
+	for _, n := range s.r.Nodes {
+		if n.ID == nodeID {
+			return cloneStrings(n.TLSSPKISHA256), true
+		}
+	}
+	return nil, false
+}
+
 // AgentHolder reports whether nodeID is named in agentID's holders list.
 func (s *Snapshot) AgentHolder(agentID, nodeID string) bool {
 	a, ok := s.AgentByID(agentID)
@@ -357,10 +371,15 @@ func SnapshotFromBytes(data []byte) (*Snapshot, error) {
 // accepted current roster plus persistent fork state. Callers must serialize
 // access to a Verifier.
 type Verifier struct {
-	Anchor  *Anchor
-	Skew    time.Duration
-	Logger  *slog.Logger
-	Now     func() time.Time
+	// Anchor is the local trusted coordinator configuration.
+	Anchor *Anchor
+	// Skew is the allowed clock skew; zero selects 60 seconds.
+	Skew time.Duration
+	// Logger receives fork and diagnostic messages.
+	Logger *slog.Logger
+	// Now returns the verifier clock; nil uses time.Now.
+	Now func() time.Time
+	// Current is the currently accepted immutable snapshot, if any.
 	Current *Snapshot
 
 	forked  bool
@@ -374,9 +393,13 @@ type Verifier struct {
 // VerifierState is a complete in-memory verification state snapshot. Current
 // is immutable once installed, so callers may retain it for rollback.
 type VerifierState struct {
-	Current    *Snapshot
-	Forked     bool
-	ForkSeq    int64
+	// Current is the installed snapshot.
+	Current *Snapshot
+	// Forked reports whether fail-closed fork state is active.
+	Forked bool
+	// ForkSeq is the highest forked sequence number.
+	ForkSeq int64
+	// CredExpiry remembers last seen credential expiry times.
 	CredExpiry map[string]time.Time
 }
 

@@ -5,7 +5,7 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M4 roster policy backend, helper commands and transport security, plus M5 S0-S4 resource subscriptions implemented.**
+Status: **M4 roster policy backend, helper commands and transport security, M5 S0-S4 resource subscriptions, and M5 S5-S6 public roster packages and fleetview one-shot example implemented.**
 The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md), the M5
 design in [`docs/design/M5-design.md`](docs/design/M5-design.md), its SDK
 findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), and
@@ -611,15 +611,16 @@ SPKI hash.
 
 ### How a client verifies
 
-Clients resolve the agent's owning node from a verified roster snapshot with
-`internal/pinning` and build the dial configuration from that target:
+Clients verify rosters and look up nodes, agents, credentials and pins with
+the public `roster` package, and sign requests or build pinned TLS transports
+with the public `rosterauth` package. Both packages import only the Go
+standard library and are unstable until 1.0 (M6). For example:
 
 ```go
-target, err := pinning.ResolveAgentNode(snapshot, "agent-build")
-if err != nil {
-    return err
-}
-tlsConfig, err := target.TLSConfig(roots) // roots nil selects system roots
+target, err := rosterauth.Target{
+    AgentID: agentID, NodeID: nodeID, Listen: node.Listen,
+    Host: host, Port: port, Pins: node.TLSSPKISHA256,
+}.TLSConfig(roots) // roots nil selects system roots
 if err != nil {
     return err
 }
@@ -637,14 +638,19 @@ falls back to standard certificate validation against its configured roots and
 the `listen` host name. Request signatures (`AgentStatus-Auth`) still
 authenticate the caller over the TLS channel.
 
-For clients that keep using a roster across rotations, pass a current-snapshot
-source such as a `policy.RosterProvider`'s `CurrentSnapshot` method to
-`pinning.NewRosterClient` (or `pinning.NewRosterDialer`). The client checks the
-current usable snapshot before each request or new connection, rejects expired
-and not-yet-valid snapshots, and replaces its cached transport and closes idle
-connections whenever the roster binding (target address or pins) changes.
-`pinning.RosterTLSConfig` provides the same per-handshake snapshot and pin
-check for a single `tls.Config`.
+`rosterauth.NewRoundTripper` returns an `http.RoundTripper` that signs every
+request with a fresh `AgentStatus-Auth` header and applies the same TLS 1.3
+pinning or standard-validation rules. The internal compatibility helpers
+mirror the same target, dialer and roster-client behavior for in-tree tests.
+
+## Fleet-view example (M5 S5-S6)
+
+The one-shot example consumer lives in
+[`examples/fleetview`](examples/fleetview/README.md). It verifies a roster
+locally, signs every MCP request over pinned HTTPS and prints a text table or
+`--json` array. Build it with `go build ./examples/fleetview`; see its README
+for usage, input formats, exit codes and what it must not do. `--watch` is
+scheduled for M5 slice S9.
 
 ## Init system files
 

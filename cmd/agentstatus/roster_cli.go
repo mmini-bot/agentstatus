@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mmini-bot/agentstatus/internal/pinning"
-	"github.com/mmini-bot/agentstatus/internal/roster"
 	"github.com/mmini-bot/agentstatus/internal/vectors"
+	"github.com/mmini-bot/agentstatus/roster"
+	"github.com/mmini-bot/agentstatus/rosterauth"
 )
 
 type cliFailure struct {
@@ -444,7 +444,7 @@ func rosterPinCLI(args []string) int {
 	if err != nil {
 		return rosterFail(1, "invalid_cert", err.Error()).print()
 	}
-	fmt.Fprintln(os.Stdout, pinning.SPKISHA256(cert))
+	fmt.Fprintln(os.Stdout, rosterauth.SPKISHA256(cert))
 	return 0
 }
 

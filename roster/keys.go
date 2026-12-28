@@ -19,10 +19,14 @@ const (
 // KeyPair holds an Ed25519 key pair and its derived key id. The seed is kept
 // so callers can write it once to an owner-only file; it is never printed.
 type KeyPair struct {
-	Seed    [ed25519.SeedSize]byte
+	// Seed is the 32-byte Ed25519 seed.
+	Seed [ed25519.SeedSize]byte
+	// Private is the derived Ed25519 private key.
 	Private ed25519.PrivateKey
-	Public  ed25519.PublicKey
-	KID     string
+	// Public is the derived Ed25519 public key.
+	Public ed25519.PublicKey
+	// KID is the derived 16-character lowercase hex key id.
+	KID string
 }
 
 // GenerateKey creates a new random Ed25519 key pair.

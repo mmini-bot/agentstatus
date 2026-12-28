@@ -17,7 +17,7 @@ import (
 	"strings"
 
 	"github.com/mmini-bot/agentstatus/internal/mcpserver"
-	"github.com/mmini-bot/agentstatus/internal/roster"
+	"github.com/mmini-bot/agentstatus/roster"
 )
 
 // transportSetup is the validated listen and TLS configuration for an

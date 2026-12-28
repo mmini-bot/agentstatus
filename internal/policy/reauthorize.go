@@ -5,7 +5,7 @@ import (
 	"crypto/subtle"
 	"time"
 
-	"github.com/mmini-bot/agentstatus/internal/roster"
+	"github.com/mmini-bot/agentstatus/roster"
 )
 
 // Binding holds the non-secret facts captured when the subscribing request

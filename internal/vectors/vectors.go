@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/policy"
-	"github.com/mmini-bot/agentstatus/internal/roster"
+	"github.com/mmini-bot/agentstatus/roster"
 )
 
 // Required roster vector directory names from section 8.2.
