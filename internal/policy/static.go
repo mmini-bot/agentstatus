@@ -184,6 +184,9 @@ type StaticTokens struct {
 	lastBytes  []byte
 	generation uint64
 	now        func() time.Time
+
+	changeGen  uint64
+	changeWait chan struct{}
 }
 
 // NewStaticTokens creates a static-token provider and attempts an initial
@@ -194,9 +197,10 @@ func NewStaticTokens(path string, logger *slog.Logger) (*StaticTokens, error) {
 		logger = slog.Default()
 	}
 	p := &StaticTokens{
-		path:   path,
-		logger: logger,
-		now:    time.Now,
+		path:       path,
+		logger:     logger,
+		now:        time.Now,
+		changeWait: make(chan struct{}),
 	}
 	err := p.Reload()
 	return p, err
@@ -210,22 +214,53 @@ func (p *StaticTokens) Path() string { return p.path }
 func (p *StaticTokens) Reload() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.reloadLocked()
+	err := p.reloadLocked()
+	// An explicit reload is a policy event even if the file bytes are
+	// unchanged, for example on SIGHUP.
+	p.notifyChangeLocked()
+	return err
+}
+
+func (p *StaticTokens) notifyChangeLocked() {
+	p.changeGen++
+	if p.changeWait != nil {
+		close(p.changeWait)
+	}
+	p.changeWait = make(chan struct{})
+}
+
+// Changes implements PolicyChanges. The generation increases on every token
+// file reload or content change that can affect a decision.
+func (p *StaticTokens) Changes() (uint64, <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.changeWait == nil {
+		p.changeWait = make(chan struct{})
+	}
+	return p.changeGen, p.changeWait
 }
 
 func (p *StaticTokens) reloadLocked() error {
 	data, err := os.ReadFile(p.path)
 	if err != nil {
+		changed := p.loaded || len(p.entries) > 0 || p.lastBytes != nil
 		p.entries = nil
 		p.loaded = false
 		p.lastBytes = nil
+		if changed {
+			p.notifyChangeLocked()
+		}
 		return fmt.Errorf("reading token file: %w", err)
 	}
 	entries, err := parseTokenFile(data)
 	if err != nil {
+		changed := p.loaded || len(p.entries) > 0 || p.lastBytes != nil
 		p.entries = nil
 		p.loaded = false
 		p.lastBytes = nil
+		if changed {
+			p.notifyChangeLocked()
+		}
 		return err
 	}
 	p.entries = entries
@@ -242,9 +277,13 @@ func (p *StaticTokens) ensureFresh() error {
 	defer p.mu.Unlock()
 	data, err := os.ReadFile(p.path)
 	if err != nil {
+		changed := p.loaded || len(p.entries) > 0 || p.lastBytes != nil
 		p.entries = nil
 		p.loaded = false
 		p.lastBytes = nil
+		if changed {
+			p.notifyChangeLocked()
+		}
 		return fmt.Errorf("reading token file: %w", err)
 	}
 	if p.loaded && bytes.Equal(data, p.lastBytes) {
@@ -255,12 +294,14 @@ func (p *StaticTokens) ensureFresh() error {
 		p.entries = nil
 		p.loaded = false
 		p.lastBytes = nil
+		p.notifyChangeLocked()
 		return err
 	}
 	p.entries = entries
 	p.loaded = true
 	p.lastBytes = append(p.lastBytes[:0], data...)
 	p.generation++
+	p.notifyChangeLocked()
 	return nil
 }
 
@@ -499,32 +540,54 @@ func (p *StaticTokens) Authorize(ctx context.Context, principal Principal, agent
 	if !found {
 		return Decision{Level: LevelNone, Reason: "token entry revoked or unknown"}, nil
 	}
-	if !match.notBefore.IsZero() && now.Before(match.notBefore) {
-		return Decision{Level: LevelNone, Reason: "credential not yet valid"}, nil
-	}
-	if !match.notAfter.IsZero() && !now.Before(match.notAfter) {
-		return Decision{Level: LevelNone, Reason: "credential expired"}, nil
-	}
 	if !principal.NotAfter.IsZero() && !now.Before(principal.NotAfter) {
 		return Decision{Level: LevelNone, Reason: "credential expired"}, nil
 	}
-	if len(match.entry.Agents) > 0 && !containsWildcard(match.entry.Agents, agentID) {
-		return Decision{Level: LevelNone, Reason: "agent not permitted for token"}, nil
+	_, d := p.evaluateStaticEntry(match, principal.ID, principal.Holder, agentID, now)
+	return d, nil
+}
+
+func staticDeadline(entry parsedEntry) time.Time {
+	return entry.notAfter
+}
+
+// evaluateStaticEntry is shared by Authorize and Reauthorize so the request
+// path and re-authorization cannot drift apart. It applies not_before,
+// not_after, agents, holder_for and the design 5.2 invariants.
+func (p *StaticTokens) evaluateStaticEntry(entry parsedEntry, principalID string, holder bool, agentID string, now time.Time) (Principal, Decision) {
+	principal := Principal{
+		ID:       entry.entry.Name,
+		Holder:   holder,
+		NotAfter: entry.notAfter,
 	}
-	level := match.entry.Level
+	levelNone := func(reason string) (Principal, Decision) {
+		return principal, Decision{Level: LevelNone, Reason: reason}
+	}
+	if !entry.notBefore.IsZero() && now.Before(entry.notBefore) {
+		return levelNone("credential not yet valid")
+	}
+	if !entry.notAfter.IsZero() && !now.Before(entry.notAfter) {
+		return levelNone("credential expired")
+	}
+	if len(entry.entry.Agents) > 0 && !containsWildcard(entry.entry.Agents, agentID) {
+		return levelNone("agent not permitted for token")
+	}
+	level := entry.entry.Level
 	reason := "static token"
 	if level == LevelHolder {
-		if principal.Holder && holderForAgent(match.entry.HolderFor, agentID) {
+		if holder && holderForAgent(entry.entry.HolderFor, agentID) {
 			// Allowed as a named holder.
 		} else {
 			level = LevelRuntime
 			reason = "holder required for level 4"
-			p.logger.Warn("policy: level 4 without holder flag capped at level 3",
-				"principal", principal.ID, "agent_id", agentID)
+			if p.logger != nil {
+				p.logger.Warn("policy: level 4 without holder flag capped at level 3",
+					"principal", principalID, "agent_id", agentID)
+			}
 		}
 	}
-	d := Decision{Level: level, Until: match.notAfter, Reason: reason}
-	return EnforceInvariants(principal, d, p.logger), nil
+	d := Decision{Level: level, Until: staticDeadline(entry), Reason: reason}
+	return principal, EnforceInvariants(principal, d, p.logger)
 }
 
 func containsWildcard(list []string, value string) bool {

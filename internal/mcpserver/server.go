@@ -15,13 +15,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
+	"github.com/mmini-bot/agentstatus/internal/notifier"
 	"github.com/mmini-bot/agentstatus/internal/policy"
 	"github.com/mmini-bot/agentstatus/internal/version"
 )
@@ -65,12 +69,29 @@ type Config struct {
 	// AllowedOrigins lists explicit external origin URLs accepted in the
 	// Origin header when AllowNonLoopback is true.
 	AllowedOrigins []string
+
+	// Resource subscription configuration. Zero values select the design
+	// defaults; subscriptions are enabled unless DisableSubscriptions is set.
+	DisableSubscriptions         bool
+	SubscriptionMinInterval      time.Duration
+	SubscriptionSweepInterval    time.Duration
+	CloseGrace                   time.Duration
+	MaxSubscriptionsPerPrincipal int
+	MaxSubscriptionsPerEndpoint  int
+	MaxSessions                  int
+	IdleSessionTimeout           time.Duration
+	MaxSendBlock                 time.Duration
+	NotifyWorkers                int
+	// Clock drives notifier coalescing and authorization deadlines. Nil uses
+	// the system clock.
+	Clock notifier.Clock
 }
 
 type authInfo struct {
 	principal policy.Principal
 	level     policy.Level
 	until     time.Time
+	binding   policy.Binding
 }
 
 type authKey struct{}
@@ -101,21 +122,51 @@ type allowedOrigin struct {
 	port   string
 }
 
-// Service owns the MCP server and its stateless HTTP transport.
+// Service owns the MCP server, its stateful Streamable HTTP transport and
+// the subscription runtime.
 type Service struct {
 	cfg      Config
 	logger   *slog.Logger
 	maxLevel policy.Level
 	server   *mcp.Server
 	http     *mcp.StreamableHTTPHandler
+	settings subscriptionSettings
 
 	allowedHosts   []endpointAuthority
 	allowedOrigins []allowedOrigin
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+
+	sessions *sessionManager
+	notifier *notifier.Notifier
+	delivery *deliveryManager
+	clock    notifier.Clock
+
+	admissionMu sync.Mutex
+	admissions  map[string]*sessionAdmission
+
+	stdioMu         sync.Mutex
+	stdio           *stdioWriter
+	sdkBroadcasts   atomic.Uint64
+	middlewareCalls atomic.Uint64
+
+	keyMu       sync.RWMutex
+	keyCache    [5][32]byte
+	keyCacheSet bool
+
+	localMu     sync.Mutex
+	localReauth *policy.LocalReauthorizer
+
+	notifyMu    sync.Mutex
+	roundMu     sync.Mutex
+	activeRound *notificationRound
+	roundSeq    uint64
 }
 
-// New builds the MCP service. M1 exposes a stateless Streamable HTTP server:
-// every HTTP request authenticates and authorizes from scratch, so credential
-// changes take effect within an existing client session.
+// New builds the MCP service. It serves stateful Streamable HTTP sessions so
+// resource subscriptions, session binding and the standalone GET stream work.
 func New(cfg Config) (*Service, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("mcpserver: nil store")
@@ -131,25 +182,46 @@ func New(cfg Config) (*Service, error) {
 	if !maxLevel.Valid() {
 		return nil, fmt.Errorf("mcpserver: invalid max level %d", int(maxLevel))
 	}
+	settings := settingsFromConfig(cfg)
 	authorities := append([]string(nil), cfg.AllowedHosts...)
 	authorities = append(authorities, cfg.AllowedAuthorities...)
+	clock := cfg.Clock
+	if clock == nil {
+		clock = notifier.SystemClock
+	}
 	s := &Service{
 		cfg:          cfg,
 		logger:       logger,
 		maxLevel:     maxLevel,
+		settings:     settings,
 		allowedHosts: parseEndpointAuthorities(authorities),
+		clock:        clock,
+		admissions:   make(map[string]*sessionAdmission),
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.sessions = newSessionManager(s, settings.maxSessions, settings.idleTimeout)
 	for _, raw := range cfg.AllowedOrigins {
 		if o, ok := parseAllowedOrigin(raw); ok {
 			s.allowedOrigins = append(s.allowedOrigins, o)
 		}
 	}
+	opts := &mcp.ServerOptions{
+		Logger:                    logger,
+		SupportedProtocolVersions: legacyProtocolVersions(),
+		Capabilities: &mcp.ServerCapabilities{
+			Logging:   &mcp.LoggingCapabilities{},
+			Tools:     &mcp.ToolCapabilities{},
+			Resources: &mcp.ResourceCapabilities{Subscribe: settings.enabled, ListChanged: false},
+		},
+	}
+	if settings.enabled {
+		opts.SubscribeHandler = s.handleSubscribe
+		opts.UnsubscribeHandler = s.handleUnsubscribe
+	}
 	s.server = mcp.NewServer(&mcp.Implementation{
 		Name:    "agentstatus",
 		Version: version.Version,
-	}, &mcp.ServerOptions{
-		Logger: logger,
-	})
+	}, opts)
 	s.server.AddResource(&mcp.Resource{
 		URI:         StatusURI,
 		Name:        "status",
@@ -178,19 +250,21 @@ func New(cfg Config) (*Service, error) {
 			"properties": map[string]any{},
 		},
 	}, s.handleWhoami)
+	s.server.AddReceivingMiddleware(s.receivingMiddleware())
+	if settings.enabled {
+		s.server.AddSendingMiddleware(s.sendingMiddleware())
+	}
 
 	s.http = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return s.server
 	}, &mcp.StreamableHTTPOptions{
 		Logger:                     logger,
-		Stateless:                  true,
+		Stateless:                  false,
 		DisableLocalhostProtection: true,
 	})
+	s.startSubscriptionRuntime(s.ctx)
 	return s, nil
 }
-
-// Close releases the service. M1 has no background work to stop.
-func (s *Service) Close() {}
 
 // Handler returns the hardened HTTP handler serving Streamable HTTP at /mcp.
 func (s *Service) Handler() http.Handler {
@@ -215,12 +289,33 @@ func (s *Service) ServeStdio(ctx context.Context) error {
 		s.logger.Warn("policy: level 4 without holder flag capped at level 3",
 			"principal", principal.ID)
 	}
+	decision := policy.Decision{Level: level, Reason: "local stdio"}
+	binding := policy.Binding{Backend: "local", Principal: principal.ID}
+	if s.settings.enabled {
+		l := s.setLocalAuth(principal, decision)
+		if b, ok := l.BindingFor(principal); ok {
+			binding = b
+		}
+		defer s.clearLocalAuth()
+	}
 	info := authInfo{
 		principal: principal,
 		level:     level,
+		binding:   binding,
 	}
 	ctx = withAuthInfo(ctx, info)
-	return s.server.Run(ctx, &mcp.StdioTransport{})
+	stdout := newStdioWriter(os.Stdout, s.settings.maxSendBlock)
+	s.setStdioWriter(stdout)
+	defer s.clearStdioWriter(stdout)
+	reader := &stdioReader{r: os.Stdin}
+	transport := &mcp.IOTransport{Reader: reader, Writer: stdout}
+	err := s.server.Run(ctx, transport)
+	if rec := s.sessions.lookup(stdioSessionKey); rec != nil {
+		s.sessions.removeStdio(stdioSessionKey)
+	} else if s.settings.enabled {
+		s.clearLocalAuth()
+	}
+	return err
 }
 
 var errLevelZero = errors.New("permission denied: level 0 may read server information only")
@@ -383,6 +478,21 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden: invalid Origin header", http.StatusForbidden)
 		return
 	}
+	sessionID := r.Header.Get("Mcp-Session-Id")
+	if sessionID != "" && s.sessions.lookup(sessionID) == nil {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	var bodyData []byte
+	var bodyHash [32]byte
+	var bodySize int
+	if s.cfg.Policy != nil || r.Method == http.MethodPost {
+		var ok bool
+		bodyData, bodyHash, bodySize, ok = s.readAndRestoreBody(w, r, caps)
+		if !ok {
+			return
+		}
+	}
 	var info authInfo
 	if s.cfg.Policy == nil {
 		info = authInfo{
@@ -390,10 +500,6 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			level:     policy.LevelNone,
 		}
 	} else {
-		bodyHash, bodySize, ok := s.readAndRestoreBody(w, r, caps)
-		if !ok {
-			return
-		}
 		path, query := rawRequestTargetParts(r)
 		aud := s.cfg.AgentID
 		if ap, ok := s.cfg.Policy.(interface{ ExpectedAudience() string }); ok {
@@ -417,25 +523,24 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if errors.Is(err, policy.ErrUnauthenticated) {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				writeBearerFailure(w, r, bodyData)
 				return
 			}
-			s.logger.Error("policy authentication error; failing closed to level 0", "error", err)
-			info = authInfo{
-				principal: policy.Principal{ID: "anonymous"},
-				level:     policy.LevelNone,
-			}
-		} else {
+			s.logger.Error("policy authentication error; failing closed", "error", err)
+			writeBearerFailure(w, r, bodyData)
+			return
+		}
+		{
 			d, aerr := s.cfg.Policy.Authorize(r.Context(), p, s.cfg.AgentID)
 			if aerr != nil {
 				if code, status, retryAfter, ok := policy.AuthErrorInfo(aerr); ok {
 					writePolicyRefusal(w, code, status, retryAfter)
 					return
 				}
-				s.logger.Warn("policy authorization error; failing closed to level 0",
+				s.logger.Warn("policy authorization error; failing closed",
 					"principal", p.ID, "error", aerr)
-				d = policy.Decision{Level: policy.LevelNone, Reason: "authorization error"}
+				writeBearerFailure(w, r, bodyData)
+				return
 			}
 			d = policy.EnforceInvariants(p, d, s.logger)
 			if !caps.AuthoritativeCredentialWindow && !p.NotAfter.IsZero() && !time.Now().Before(p.NotAfter) {
@@ -453,6 +558,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				level:     d.Level,
 				until:     policy.CapUntil(d.Until, p.NotAfter),
 			}
+			if b, ok := s.bindingFor(p); ok {
+				info.binding = b
+			}
 			s.logger.Debug("request authorized",
 				"principal", p.ID, "level", d.Level.String(), "reason", d.Reason)
 		}
@@ -461,8 +569,63 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+
+	// Stateful session handling: enforce binding, idle activity, the session
+	// cap and find the session's standalone stream.
+	if sessionID != "" {
+		rec := s.sessions.lookup(sessionID)
+		if rec == nil {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
+		}
+		if !s.sessions.matches(sessionID, info) {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodGet {
+			if !supportsWriteDeadline(w) {
+				http.Error(w, "streaming requires write deadlines", http.StatusInternalServerError)
+				return
+			}
+			writeTimeout := s.settings.maxSendBlock
+			if writeTimeout > 0 {
+				// Give the sender's max-send-block timer priority so it can
+				// close the session before the transport deadline fires.
+				writeTimeout += 100 * time.Millisecond
+			}
+			dw := newDeadlineWriter(w, writeTimeout)
+			s.sessions.streamOpened(sessionID, dw)
+			defer s.sessions.streamClosed(sessionID, dw)
+			w = dw
+		} else {
+			s.sessions.touch(sessionID)
+		}
+	} else if r.Method == http.MethodPost && jsonRPCBodyMethod(bodyData) == "initialize" {
+		res := s.sessions.reserve()
+		if res == nil {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer res.release()
+		r = r.WithContext(context.WithValue(r.Context(), reservationKey{}, res))
+	}
+	r.Header.Set(internalAuthHeader, encodeAuthInfo(info))
 	r = r.WithContext(withAuthInfo(r.Context(), info))
 	s.http.ServeHTTP(w, r)
+}
+
+func jsonRPCBodyMethod(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	var msg struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return ""
+	}
+	return msg.Method
 }
 
 func policyCapabilities(p policy.PolicyProvider) policy.Capabilities {
@@ -484,6 +647,22 @@ func writePolicyRefusal(w http.ResponseWriter, code string, status, retryAfter i
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 	}
 	w.WriteHeader(status)
+}
+
+func writeBearerFailure(w http.ResponseWriter, r *http.Request, bodyData []byte) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	if r.Method == http.MethodPost {
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if len(bodyData) > 0 && json.Unmarshal(bodyData, &req) == nil && len(req.ID) > 0 && string(req.ID) != "null" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"unauthorized"}}`, req.ID)
+			return
+		}
+	}
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
 }
 
 func rawRequestTargetParts(r *http.Request) (string, string) {
@@ -521,7 +700,7 @@ func rawRequestTargetParts(r *http.Request) (string, string) {
 	return target, ""
 }
 
-func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, caps policy.Capabilities) ([32]byte, int, bool) {
+func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, caps policy.Capabilities) ([]byte, [32]byte, int, bool) {
 	limit := maxRequestBodyBytes
 	rosterBackend := caps.Roster
 	if n := caps.MaxBodyBytes; n > 0 {
@@ -534,7 +713,7 @@ func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, cap
 		}
 	}
 	if r.Body == nil {
-		return sha256.Sum256(nil), 0, true
+		return nil, sha256.Sum256(nil), 0, true
 	}
 	lr := http.MaxBytesReader(w, r.Body, int64(limit))
 	data, err := io.ReadAll(lr)
@@ -549,11 +728,11 @@ func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, cap
 		} else {
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
 		}
-		return [32]byte{}, 0, false
+		return nil, [32]byte{}, 0, false
 	}
 	_ = lr.Close()
 	r.Body = io.NopCloser(bytes.NewReader(data))
-	return sha256.Sum256(data), len(data), true
+	return data, sha256.Sum256(data), len(data), true
 }
 
 func validHostHeader(hostport string) bool {

@@ -85,7 +85,7 @@ func (s *Store) SetAdapterHello(adapterPID int, signals []string, at time.Time) 
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -110,7 +110,7 @@ func (s *Store) SetAdapterDisconnected(at time.Time) {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -189,7 +189,7 @@ func (s *Store) SetProgressFromAdapterChecked(p Progress, at time.Time) []string
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 	if phaseRejected {
 		return []string{"progress.phase"}
@@ -248,5 +248,5 @@ func (s *Store) SetProcessStartedAt(startedAt time.Time) {
 	}
 	s.startedAt = startedAt
 	s.runtime.StartedAt = FormatTime(startedAt)
-	s.version++
+	s.bumpVersionLocked()
 }

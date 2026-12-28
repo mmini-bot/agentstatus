@@ -110,7 +110,7 @@ func (s *Store) RestorePersisted(ps PersistedState) bool {
 		s.avail.Process = ProcessGone
 		s.avail.HangSuspected = false
 		s.avail.HeartbeatAgeMS = ps.Snapshot.Availability.HeartbeatAgeMS
-		s.version++
+		s.bumpVersionLocked()
 		return true
 	}
 	s.gone = false
@@ -124,7 +124,7 @@ func (s *Store) RestorePersisted(ps PersistedState) bool {
 	s.avail.HeartbeatAgeMS = 0
 	s.avail.Process = ProcessUnknown
 	s.avail.HangSuspected = false
-	s.version++
+	s.bumpVersionLocked()
 	return true
 }
 

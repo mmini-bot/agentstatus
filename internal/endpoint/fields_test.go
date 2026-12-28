@@ -47,10 +47,27 @@ func TestFieldLevelsCoverEverySchemaField(t *testing.T) {
 		if _, ok := fieldLevels[path]; !ok {
 			t.Errorf("schema field %q is missing from fields.go table", path)
 		}
+		if spec, ok := fieldLevels[path]; !ok || spec.volatile == nil {
+			t.Errorf("schema field %q is missing an explicit volatility", path)
+		} else if _, ok := FieldVolatility(path); !ok {
+			t.Errorf("schema field %q volatility is not exposed", path)
+		}
 	}
 	for path := range fieldLevels {
 		if !schemaPaths[path] {
 			t.Errorf("fields.go table contains unknown schema field %q", path)
+		}
+	}
+	// Only the three documented fields are volatile.
+	wantVolatile := map[string]bool{
+		"availability.heartbeat_age_ms": true,
+		"progress.last_progress_age_ms": true,
+		"runtime.rss_bytes":             true,
+	}
+	for path := range schemaPaths {
+		got, _ := FieldVolatility(path)
+		if got != wantVolatile[path] {
+			t.Errorf("field %q volatile = %v, want %v", path, got, wantVolatile[path])
 		}
 	}
 }

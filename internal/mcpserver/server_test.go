@@ -125,8 +125,9 @@ func connectHTTP(t *testing.T, url string, token string, opts *mcp.ClientOptions
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, opts)
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:   url + "/mcp",
-		HTTPClient: &http.Client{Transport: authRoundTripper{token: token}},
+		Endpoint:             url + "/mcp",
+		HTTPClient:           &http.Client{Transport: authRoundTripper{token: token}},
+		DisableStandaloneSSE: true,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -384,9 +385,18 @@ func TestHTTPBearerLevelTwoFilteredSnapshotAndTools(t *testing.T) {
 	}
 }
 
-func TestSubscriptionsNotSupportedInM1(t *testing.T) {
+func TestSubscriptionsDisabledByConfig(t *testing.T) {
 	store := testStore("agent-sub")
-	svc := testService(t, store, nil, policy.LevelProgress)
+	svc, err := New(Config{
+		AgentID:              store.AgentID(),
+		Store:                store,
+		StdioLevel:           policy.LevelProgress,
+		DisableSubscriptions: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
 	ts := httptest.NewServer(svc.Handler())
 	t.Cleanup(ts.Close)
 
@@ -404,12 +414,16 @@ func TestSubscriptionsNotSupportedInM1(t *testing.T) {
 	session := connectHTTP(t, ts.URL, "", opts)
 	if init := session.InitializeResult(); init != nil {
 		if init.Capabilities.Resources != nil && init.Capabilities.Resources.Subscribe {
-			t.Fatal("M1 must not advertise resource subscription capability")
+			t.Fatal("disabled subscriptions must not advertise resource subscription capability")
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = session.Subscribe(ctx, &mcp.SubscribeParams{URI: StatusURI})
+	if err := session.Subscribe(ctx, &mcp.SubscribeParams{URI: StatusURI}); err == nil {
+		t.Fatal("disabled subscriptions accepted a subscribe request")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "method not found") {
+		t.Errorf("disabled subscribe error = %v, want method not found", err)
+	}
 	now := time.Now().UTC()
 	store.Heartbeat(endpoint.Heartbeat{
 		At:              now,
@@ -419,27 +433,8 @@ func TestSubscriptionsNotSupportedInM1(t *testing.T) {
 	})
 	select {
 	case <-notifications:
-		t.Fatal("M1 must not send resource update notifications")
+		t.Fatal("disabled subscriptions sent a resource update notification")
 	case <-time.After(150 * time.Millisecond):
-	}
-
-	// The legacy resources/subscribe method is not registered either.
-	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"status://self"}}`)
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", "2025-06-18")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(respBody), "error") || !strings.Contains(string(respBody), "32601") {
-		t.Errorf("legacy resources/subscribe should be method-not-found, got status %d body %s", resp.StatusCode, respBody)
 	}
 }
 
@@ -579,7 +574,7 @@ func TestHTTPSameSessionCredentialReplacementTakesEffect(t *testing.T) {
 	if initialWho["principal"] != "alice" || initialWho["level"] != "progress" {
 		t.Fatalf("initial whoami = %v, want alice at progress", initialWho)
 	}
-	replacement := policy.NewEntry("bob", policy.LevelPresence, newToken, []string{"agent-session-replace"}, nil, now.Add(-time.Hour), now.Add(time.Hour))
+	replacement := policy.NewEntry("alice", policy.LevelPresence, newToken, []string{"agent-session-replace"}, nil, now.Add(-time.Hour), now.Add(time.Hour))
 	writePolicyFileAt(t, path, []policy.Entry{replacement})
 	if res, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: StatusURI}); err == nil {
 		t.Fatalf("old credential still served status after replacement: %+v", res)
@@ -606,8 +601,8 @@ func TestHTTPSameSessionCredentialReplacementTakesEffect(t *testing.T) {
 		t.Errorf("replacement presence credential leaked runtime: %v", snap)
 	}
 	who := callToolJSON(t, session, "whoami", map[string]any{})
-	if who["principal"] != "bob" || who["level"] != "presence" || who["holder"] != false {
-		t.Errorf("replacement whoami = %v, want bob at presence", who)
+	if who["principal"] != "alice" || who["level"] != "presence" || who["holder"] != false {
+		t.Errorf("replacement whoami = %v, want alice at presence", who)
 	}
 }
 

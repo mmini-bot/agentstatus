@@ -125,6 +125,7 @@ func newRosterHTTPFixture(t *testing.T) (*policy.RosterProvider, map[string]rost
 		Credentials: []roster.Credential{
 			mkCred("cred-observe", "node-c", "observe", nil),
 			mkCred("cred-read", "node-c", "read", nil),
+			mkCred("cred-read-2", "node-c", "read", nil),
 			mkCred("cred-hold-no", "node-c", "hold", nil),
 			mkCred("cred-hold-ok", "node-b", "hold", []string{"agent-build"}),
 		},
@@ -168,11 +169,12 @@ func newRosterHTTPFixture(t *testing.T) (*policy.RosterProvider, map[string]rost
 		t.Fatal(err)
 	}
 	ids := map[string]rosterIdentity{
-		"level0": {name: "node-a", priv: nodeAPriv, cred: ""},
-		"level1": {name: "node-c", priv: nodeCPriv, cred: "cred-observe"},
-		"level2": {name: "node-c", priv: nodeCPriv, cred: "cred-read"},
-		"level3": {name: "node-b", priv: nodeBPriv, cred: ""},
-		"level4": {name: "node-b", priv: nodeBPriv, cred: "cred-hold-ok"},
+		"level0":     {name: "node-a", priv: nodeAPriv, cred: ""},
+		"level1":     {name: "node-c", priv: nodeCPriv, cred: "cred-observe"},
+		"level2":     {name: "node-c", priv: nodeCPriv, cred: "cred-read"},
+		"level2-alt": {name: "node-c", priv: nodeCPriv, cred: "cred-read-2"},
+		"level3":     {name: "node-b", priv: nodeBPriv, cred: ""},
+		"level4":     {name: "node-b", priv: nodeBPriv, cred: "cred-hold-ok"},
 	}
 	return provider, ids, "agent-build@node-a.example.net", fixedNow
 }
@@ -181,8 +183,9 @@ func connectRosterHTTP(t *testing.T, url string, rt *rosterSigningRoundTripper) 
 	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "roster-test-client", Version: "1"}, nil)
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:   url + "/mcp",
-		HTTPClient: &http.Client{Transport: rt},
+		Endpoint:             url + "/mcp",
+		HTTPClient:           &http.Client{Transport: rt},
+		DisableStandaloneSSE: true,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

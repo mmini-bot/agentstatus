@@ -168,6 +168,9 @@ type RosterProvider struct {
 	nonces  map[nonceKey]time.Time
 	perNode map[string]int
 	expiryQ nonceExpiryHeap
+
+	changeGen  uint64
+	changeWait chan struct{}
 }
 
 type nonceKey struct {
@@ -221,11 +224,12 @@ func NewRosterProvider(cfg RosterConfig) (*RosterProvider, error) {
 		logger = slog.Default()
 	}
 	p := &RosterProvider{
-		cfg:     cfg,
-		logger:  logger,
-		nowFn:   cfg.Now,
-		nonces:  make(map[nonceKey]time.Time),
-		perNode: make(map[string]int),
+		cfg:        cfg,
+		logger:     logger,
+		nowFn:      cfg.Now,
+		nonces:     make(map[nonceKey]time.Time),
+		perNode:    make(map[string]int),
+		changeWait: make(chan struct{}),
 	}
 	if p.nowFn == nil {
 		p.nowFn = time.Now
@@ -318,6 +322,25 @@ func NewRosterProvider(cfg RosterConfig) (*RosterProvider, error) {
 			"code", roster.ErrorCode(loadErr))
 	}
 	return p, nil
+}
+
+func (p *RosterProvider) notifyChangeLocked() {
+	p.changeGen++
+	if p.changeWait != nil {
+		close(p.changeWait)
+	}
+	p.changeWait = make(chan struct{})
+}
+
+// Changes implements PolicyChanges. The generation increases on every
+// accepted roster install and every fork-state transition.
+func (p *RosterProvider) Changes() (uint64, <-chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.changeWait == nil {
+		p.changeWait = make(chan struct{})
+	}
+	return p.changeGen, p.changeWait
 }
 
 // Capabilities declares explicit roster backend behavior to the transport.
@@ -539,13 +562,17 @@ func (p *RosterProvider) reloadLocked(force bool) error {
 	prev := p.verifier.State()
 	if _, err := p.verifier.Accept(data); err != nil {
 		cur := p.verifier.State()
-		if cur.Forked != prev.Forked || cur.ForkSeq != prev.ForkSeq {
+		forkChanged := cur.Forked != prev.Forked || cur.ForkSeq != prev.ForkSeq
+		if forkChanged {
 			if perr := p.persistForkLocked(); perr != nil {
 				p.logger.Error("persisting roster fork state failed; failing closed", "error", perr)
 				p.stateErr = roster.NewError(roster.CodeIOError, "persisting roster fork state failed")
 			}
 		}
 		p.noteAcceptFailureLocked(data, err)
+		if forkChanged {
+			p.notifyChangeLocked()
+		}
 		return err
 	}
 	if err := p.persistAcceptedLocked(); err != nil {
@@ -561,6 +588,7 @@ func (p *RosterProvider) reloadLocked(force bool) error {
 		p.stateErr = nil
 	}
 	p.clearRetryLocked()
+	p.notifyChangeLocked()
 	return nil
 }
 
@@ -788,6 +816,10 @@ func writeAtomicFile0600(path string, data []byte) error {
 }
 
 func (p *RosterProvider) validSnapshot() (*roster.Snapshot, *authError) {
+	return p.validSnapshotAt(p.now())
+}
+
+func (p *RosterProvider) validSnapshotAt(now time.Time) (*roster.Snapshot, *authError) {
 	p.ensureFresh()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -801,7 +833,7 @@ func (p *RosterProvider) validSnapshot() (*roster.Snapshot, *authError) {
 	if snap == nil {
 		return nil, p.makeAuthError(roster.CodeNoRoster, http.StatusUnauthorized, 0, "no roster has been accepted")
 	}
-	now := p.now()
+	now = now.UTC()
 	if now.Add(p.skew).Before(snap.NotBefore()) || snap.IssuedAt().After(now.Add(p.skew)) {
 		return nil, p.makeAuthError(roster.CodeRosterNotYetValid, http.StatusUnauthorized, 0, "current roster is not yet valid")
 	}
@@ -983,7 +1015,7 @@ func (p *RosterProvider) Authenticate(ctx context.Context, r *Request) (Principa
 	var notAfter time.Time
 	if parsed.hasCred {
 		if c, ok := snap.CredentialByID(parsed.cred); ok {
-			notAfter = c.NotAfter
+			notAfter = c.NotAfter.Add(p.skew)
 		}
 	}
 	holder := false
@@ -1166,10 +1198,12 @@ func (p *RosterProvider) Authorize(ctx context.Context, principal Principal, age
 		p.logger.Warn("policy: level 4 without holder flag capped at level 3",
 			"principal", principal.ID, "agent_id", agentID)
 	}
-	until := snap.NotAfter()
+	var credEnd time.Time
 	if !credEval.notAfter.IsZero() {
-		until = CapUntil(until, credEval.notAfter)
+		credEnd = credEval.notAfter.Add(p.skew)
 	}
+	principal.NotAfter = credEnd
+	until := p.rosterDeadline(snap, credEnd)
 	d := Decision{Level: effective, Until: until, Reason: reason}
 	if effective == LevelNone {
 		d.Reason = "roster grants level 0"

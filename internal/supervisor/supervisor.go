@@ -192,6 +192,7 @@ func (s *Supervisor) buildServeConfig(reg Registration, layout serve.Layout, add
 		StaleAfter:     reg.StaleAfter,
 		LostAfter:      reg.LostAfter,
 		HangAfter:      reg.HangAfter,
+		Subscriptions:  reg.Subscriptions,
 		AdapterSocket:  layout.AdapterSocket,
 		RuntimeDir:     s.opts.RuntimeDir,
 		StateFile:      layout.StateFile,
@@ -525,6 +526,7 @@ func sameEndpointConfig(a, b Registration) bool {
 		a.StaleAfter == b.StaleAfter &&
 		a.LostAfter == b.LostAfter &&
 		a.HangAfter == b.HangAfter &&
+		reflect.DeepEqual(a.Subscriptions, b.Subscriptions) &&
 		a.AgentPID == b.AgentPID &&
 		a.AgentStart == b.AgentStart
 }
@@ -795,6 +797,7 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 		StaleAfter:     req.StaleAfter,
 		LostAfter:      req.LostAfter,
 		HangAfter:      req.HangAfter,
+		Subscriptions:  req.Subscriptions,
 		AgentPID:       req.AgentPID,
 		AgentStart:     req.AgentStart,
 		Dynamic:        true,

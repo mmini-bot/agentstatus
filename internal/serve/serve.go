@@ -273,16 +273,29 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 			}
 		}
 	}
+	subs := cfg.Subscriptions
+	if subs == nil {
+		d := DefaultSubscriptionsConfig()
+		subs = &d
+	}
 	svc, err := mcpserver.New(mcpserver.Config{
-		AgentID:          cfg.AgentID,
-		Store:            store,
-		Policy:           provider,
-		Logger:           logger,
-		StdioLevel:       stdioLevel,
-		MaxLevel:         policy.LevelHolder,
-		AllowNonLoopback: transport.allowNonLoopback,
-		AllowedHosts:     allowedAuthorities,
-		AllowedOrigins:   cfg.ResolveAllowedOrigins(),
+		AgentID:                      cfg.AgentID,
+		Store:                        store,
+		Policy:                       provider,
+		Logger:                       logger,
+		StdioLevel:                   stdioLevel,
+		MaxLevel:                     policy.LevelHolder,
+		AllowNonLoopback:             transport.allowNonLoopback,
+		AllowedHosts:                 allowedAuthorities,
+		AllowedOrigins:               cfg.ResolveAllowedOrigins(),
+		DisableSubscriptions:         !cfg.SubscriptionsEnabled(),
+		SubscriptionMinInterval:      subs.MinInterval.Std(),
+		MaxSubscriptionsPerPrincipal: subs.MaxSubscriptionsPerPrincipal,
+		MaxSubscriptionsPerEndpoint:  subs.MaxSubscriptionsPerEndpoint,
+		MaxSessions:                  subs.MaxSessions,
+		IdleSessionTimeout:           subs.IdleTimeout.Std(),
+		MaxSendBlock:                 subs.MaxSendBlock.Std(),
+		NotifyWorkers:                subs.Workers,
 	})
 	if err != nil {
 		releaseLock()
@@ -493,6 +506,14 @@ func (e *Endpoint) publishIdentity() error {
 }
 
 func (e *Endpoint) closeListeners() {
+	if e.httpLn != nil {
+		_ = e.httpLn.Close()
+	}
+	// Close MCP sessions before shutting down the HTTP server so open SSE
+	// streams end instead of holding Shutdown open until its timeout.
+	if e.svc != nil {
+		e.svc.Close()
+	}
 	if e.httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := e.httpServer.Shutdown(ctx); err != nil {
@@ -500,17 +521,11 @@ func (e *Endpoint) closeListeners() {
 		}
 		cancel()
 	}
-	if e.httpLn != nil {
-		_ = e.httpLn.Close()
-	}
 	if e.adapterSrv != nil {
 		_ = e.adapterSrv.Close()
 	}
 	if e.statusSrv != nil {
 		e.statusSrv.Close()
-	}
-	if e.svc != nil {
-		e.svc.Close()
 	}
 }
 

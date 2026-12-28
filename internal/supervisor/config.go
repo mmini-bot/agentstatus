@@ -34,6 +34,8 @@ type Registration struct {
 	LostAfter  serve.Duration `json:"lost_after,omitempty"`
 	HangAfter  serve.Duration `json:"hang_after,omitempty"`
 
+	Subscriptions *serve.SubscriptionsConfig `json:"subscriptions,omitempty"`
+
 	AgentPID   int    `json:"agent_pid,omitempty"`
 	AgentStart string `json:"agent_start,omitempty"`
 
@@ -86,21 +88,22 @@ func (r *Registration) UnmarshalJSON(data []byte) error {
 // RegisterRequest is the JSON request accepted on the supervisor control
 // socket and sent by `agentstatus register`.
 type RegisterRequest struct {
-	AgentID        string           `json:"agent_id"`
-	AgentPID       int              `json:"agent_pid"`
-	AgentStart     string           `json:"agent_start,omitempty"`
-	Harness        string           `json:"harness,omitempty"`
-	Listen         string           `json:"listen,omitempty"`
-	TLSCertFile    string           `json:"tls_cert_file,omitempty"`
-	TLSKeyFile     string           `json:"tls_key_file,omitempty"`
-	AllowedHosts   []string         `json:"allowed_hosts,omitempty"`
-	AllowedOrigins []string         `json:"allowed_origins,omitempty"`
-	TokenFile      string           `json:"token_file,omitempty"`
-	Policy         *serve.PolicyRef `json:"policy,omitempty"`
-	Retention      serve.Duration   `json:"retention,omitempty"`
-	StaleAfter     serve.Duration   `json:"stale_after,omitempty"`
-	LostAfter      serve.Duration   `json:"lost_after,omitempty"`
-	HangAfter      serve.Duration   `json:"hang_after,omitempty"`
+	AgentID        string                     `json:"agent_id"`
+	AgentPID       int                        `json:"agent_pid"`
+	AgentStart     string                     `json:"agent_start,omitempty"`
+	Harness        string                     `json:"harness,omitempty"`
+	Listen         string                     `json:"listen,omitempty"`
+	TLSCertFile    string                     `json:"tls_cert_file,omitempty"`
+	TLSKeyFile     string                     `json:"tls_key_file,omitempty"`
+	AllowedHosts   []string                   `json:"allowed_hosts,omitempty"`
+	AllowedOrigins []string                   `json:"allowed_origins,omitempty"`
+	TokenFile      string                     `json:"token_file,omitempty"`
+	Policy         *serve.PolicyRef           `json:"policy,omitempty"`
+	Retention      serve.Duration             `json:"retention,omitempty"`
+	StaleAfter     serve.Duration             `json:"stale_after,omitempty"`
+	LostAfter      serve.Duration             `json:"lost_after,omitempty"`
+	HangAfter      serve.Duration             `json:"hang_after,omitempty"`
+	Subscriptions  *serve.SubscriptionsConfig `json:"subscriptions,omitempty"`
 }
 
 // UnmarshalJSON accepts pid/start field aliases on direct control socket

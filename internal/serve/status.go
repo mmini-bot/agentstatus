@@ -3,6 +3,7 @@ package serve
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +32,9 @@ type statusServer struct {
 	closed        sync.Once
 	logger        *slog.Logger
 	rosterBackend bool
+
+	watchMu    sync.Mutex
+	watchConns map[*net.UnixConn]struct{}
 }
 
 func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger, rosterBackend bool) (*statusServer, error) {
@@ -57,7 +62,14 @@ func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger, 
 		_ = os.Remove(path)
 		return nil, err
 	}
-	s := &statusServer{path: path, ln: ln, done: make(chan struct{}), logger: logger, rosterBackend: rosterBackend}
+	s := &statusServer{
+		path:          path,
+		ln:            ln,
+		done:          make(chan struct{}),
+		logger:        logger,
+		rosterBackend: rosterBackend,
+		watchConns:    make(map[*net.UnixConn]struct{}),
+	}
 	go s.acceptLoop(store)
 	return s, nil
 }
@@ -97,6 +109,12 @@ func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 	if len(line) > maxStatusRequestLine {
 		return
 	}
+	request := strings.TrimSpace(line)
+	if request == "watch" {
+		_ = conn.SetDeadline(time.Time{})
+		s.handleWatch(conn, store)
+		return
+	}
 	snap := store.Snapshot()
 	snap.Sensitive = nil
 	data, err := json.Marshal(snap)
@@ -106,6 +124,66 @@ func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 	_, _ = conn.Write(append(data, '\n'))
 }
 
+type statusWatchLine struct {
+	Version uint64   `json:"version"`
+	Keys    []string `json:"keys"`
+}
+
+func watchLineFor(version uint64, keys [5][32]byte) statusWatchLine {
+	encoded := make([]string, 4)
+	for level := 1; level <= 4; level++ {
+		encoded[level-1] = hex.EncodeToString(keys[level][:])
+	}
+	return statusWatchLine{Version: version, Keys: encoded}
+}
+
+func (s *statusServer) handleWatch(conn *net.UnixConn, store *endpoint.Store) {
+	s.watchMu.Lock()
+	s.watchConns[conn] = struct{}{}
+	s.watchMu.Unlock()
+	defer func() {
+		s.watchMu.Lock()
+		delete(s.watchConns, conn)
+		s.watchMu.Unlock()
+	}()
+	closed := make(chan struct{})
+	go func() {
+		buf := make([]byte, 1)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				close(closed)
+				return
+			}
+		}
+	}()
+	var last uint64
+	haveLast := false
+	for {
+		ch := store.ChangeNotify()
+		v, keys := store.VersionAndKeys()
+		if !haveLast || v != last {
+			line := watchLineFor(v, keys)
+			data, err := json.Marshal(line)
+			if err != nil {
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := conn.Write(append(data, '\n')); err != nil {
+				return
+			}
+			last = v
+			haveLast = true
+		}
+		select {
+		case <-ch:
+		case <-closed:
+			return
+		case <-s.done:
+			return
+		}
+	}
+}
+
 func (s *statusServer) Close() {
 	if s == nil {
 		return
@@ -113,6 +191,11 @@ func (s *statusServer) Close() {
 	s.closed.Do(func() {
 		_ = s.ln.Close()
 		_ = os.Remove(s.path)
+		s.watchMu.Lock()
+		for conn := range s.watchConns {
+			_ = conn.Close()
+		}
+		s.watchMu.Unlock()
 		<-s.done
 	})
 }
@@ -129,6 +212,14 @@ type remoteStore struct {
 
 	mu    sync.Mutex
 	bound os.FileInfo
+
+	watchMu  sync.Mutex
+	version  uint64
+	keys     [5][32]byte
+	watchSet bool
+	changed  chan struct{}
+	ready    chan struct{}
+	readyOne sync.Once
 }
 
 func (r *remoteStore) unknownSnapshot() endpoint.Snapshot {
@@ -157,19 +248,155 @@ func (r *remoteStore) bindSocket() {
 	r.mu.Unlock()
 }
 
+// checkSocket verifies that the socket path still refers to the bound
+// endpoint instance. If no instance has been bound yet, it binds the current
+// socket identity. Snapshot reads and watch connections share this check so
+// neither can cross over to a replacement endpoint.
+func (r *remoteStore) checkSocket() bool {
+	r.mu.Lock()
+	bound := r.bound
+	r.mu.Unlock()
+	info, err := os.Stat(r.socket)
+	if err != nil {
+		return false
+	}
+	if bound == nil {
+		r.mu.Lock()
+		if r.bound == nil {
+			r.bound = info
+		}
+		bound = r.bound
+		r.mu.Unlock()
+	}
+	return os.SameFile(bound, info)
+}
+
+func (r *remoteStore) waitWatchReady(ctx context.Context, timeout time.Duration) error {
+	if r.ready == nil {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errors.New("timed out waiting for initial watch baseline")
+	}
+}
+
+func (r *remoteStore) ChangeNotify() <-chan struct{} {
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+	if r.changed == nil {
+		r.changed = make(chan struct{})
+	}
+	return r.changed
+}
+
+func (r *remoteStore) VersionAndKeys() (uint64, [5][32]byte) {
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+	return r.version, r.keys
+}
+
+func (r *remoteStore) applyWatch(version uint64, keys [5][32]byte) {
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+	if r.watchSet && r.version == version && r.keys == keys {
+		return
+	}
+	r.version = version
+	r.keys = keys
+	r.watchSet = true
+	if r.changed == nil {
+		r.changed = make(chan struct{})
+	} else {
+		close(r.changed)
+		r.changed = make(chan struct{})
+	}
+	if r.ready != nil {
+		r.readyOne.Do(func() { close(r.ready) })
+	}
+}
+
+func (r *remoteStore) watchLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := r.watchOnce(ctx); err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+}
+
+func (r *remoteStore) watchOnce(ctx context.Context) error {
+	if !r.checkSocket() {
+		return errors.New("status socket identity changed")
+	}
+	conn, err := net.DialTimeout("unix", r.socket, time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if !r.checkSocket() {
+		return errors.New("status socket identity changed")
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := io.WriteString(conn, "watch\n"); err != nil {
+		return err
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	reader := bufio.NewReaderSize(conn, 4096)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var wl statusWatchLine
+			if json.Unmarshal(line, &wl) == nil && len(wl.Keys) == 4 {
+				var keys [5][32]byte
+				ok := true
+				for i, s := range wl.Keys {
+					raw, herr := hex.DecodeString(s)
+					if herr != nil || len(raw) != 32 {
+						ok = false
+						break
+					}
+					copy(keys[i+1][:], raw)
+				}
+				if ok {
+					r.applyWatch(wl.Version, keys)
+				}
+			}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+}
+
 func (r *remoteStore) Snapshot() endpoint.Snapshot {
 	timeout := r.timeout
 	if timeout <= 0 {
 		timeout = time.Second
 	}
-	r.mu.Lock()
-	bound := r.bound
-	r.mu.Unlock()
-	if bound != nil {
-		info, err := os.Stat(r.socket)
-		if err != nil || !os.SameFile(bound, info) {
-			return r.unknownSnapshot()
-		}
+	if !r.checkSocket() {
+		return r.unknownSnapshot()
 	}
 	conn, err := net.DialTimeout("unix", r.socket, timeout)
 	if err == nil {
@@ -186,9 +413,6 @@ func (r *remoteStore) Snapshot() endpoint.Snapshot {
 					snap.Sensitive = nil
 					if snap.Withheld == nil {
 						snap.Withheld = []string{}
-					}
-					if bound == nil {
-						r.bindSocket()
 					}
 					return snap
 				}
@@ -233,8 +457,15 @@ func RunStdioAttach(ctx context.Context, agentID, runtimeDir string, level polic
 		return fmt.Errorf("attach %s: %w", agentID, err)
 	}
 	_ = conn.Close()
-	store := &remoteStore{agentID: agentID, socket: layout.StatusSocket, timeout: time.Second}
+	store := &remoteStore{agentID: agentID, socket: layout.StatusSocket, timeout: time.Second, ready: make(chan struct{})}
 	store.bindSocket()
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	go store.watchLoop(watchCtx)
+	if err := store.waitWatchReady(ctx, 2*time.Second); err != nil {
+		cancelWatch()
+		return fmt.Errorf("attach %s: initial watch baseline: %w", agentID, err)
+	}
 	svc, err := mcpserver.New(mcpserver.Config{
 		AgentID:    agentID,
 		Store:      store,

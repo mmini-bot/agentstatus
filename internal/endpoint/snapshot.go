@@ -116,8 +116,8 @@ func filterMap(m map[string]any, prefix string, level policy.Level) map[string]a
 		if prefix != "" {
 			path = prefix + "." + k
 		}
-		fl, ok := fieldLevels[path]
-		if !ok || level < fl {
+		spec, ok := fieldLevels[path]
+		if !ok || level < spec.level {
 			continue
 		}
 		if child, ok := v.(map[string]any); ok {
@@ -151,9 +151,9 @@ func (s Snapshot) Filter(level policy.Level) map[string]any {
 	out := filterMap(m, "", level)
 	visible := make([]any, 0, len(s.Withheld))
 	for _, path := range s.Withheld {
-		fl, ok := fieldLevels[path]
-		if !ok {
-			fl = policy.LevelHolder
+		fl := policy.LevelHolder
+		if spec, ok := fieldLevels[path]; ok {
+			fl = spec.level
 		}
 		if level >= fl {
 			visible = append(visible, path)

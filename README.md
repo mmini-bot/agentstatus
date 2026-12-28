@@ -5,10 +5,12 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M4 roster policy backend, helper commands and transport security implemented.**
-The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md) and the
-roster wire format and request authentication specification is in
-[`docs/roster-spec.md`](docs/roster-spec.md). Subscriptions are later work.
+Status: **M4 roster policy backend, helper commands and transport security, plus M5 S0-S4 resource subscriptions implemented.**
+The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md), the M5
+design in [`docs/design/M5-design.md`](docs/design/M5-design.md), its SDK
+findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), and
+the roster wire format and request authentication specification in
+[`docs/roster-spec.md`](docs/roster-spec.md).
 
 ## Shape of the design
 
@@ -72,9 +74,11 @@ Streamable HTTP URL:
 
 Configure any MCP Streamable HTTP client with that URL and the header
 `Authorization: Bearer <token>`. The server exposes the resource
-`status://self` and the tools `get_status` and `whoami`. HTTP is stateless: every
-request re-authenticates and re-authorizes, so token changes apply immediately
-within an open client session. The permission level decides what is returned:
+`status://self` and the tools `get_status` and `whoami`. HTTP uses stateful
+MCP sessions bound to the principal that initialized them, while every request
+still authenticates and re-authorizes from scratch, so policy changes apply
+immediately within an open session. A request carrying an existing session id
+as a different principal gets HTTP 404. The permission level decides what is returned:
 level 2 exposes progress, level 3 adds the `runtime` block, and level 4
 (`holder`) adds the `sensitive` block when the token explicitly names the
 agent in `holder_for`. Without a token file every HTTP caller gets level 0
@@ -170,9 +174,9 @@ same flags M1 already has (`--agent-id`, `--token-file`, `--http`,
 `--stdio-level`, `--stale-after`, `--lost-after`, `--hang-after`, `--retention`,
 and so on), plus `--runtime-dir`, `--adapter-socket`, `--state-file`,
 `--pid-file`, `--status-socket` and `--attach`. It serves the same snapshot,
-field-level filtering, stateless Streamable HTTP on loopback, strict RFC 6750
-bearer parsing, fail-closed level 0 policy and MCP tools as M1, now with level 3
-runtime visibility and the M2 states:
+field-level filtering, stateful Streamable HTTP sessions on loopback, strict
+RFC 6750 bearer parsing, fail-closed level 0 policy, MCP tools and resource
+subscriptions as M1/M4, now with level 3 runtime visibility and the M2 states:
 
 | Effective state | Condition |
 |---|---|
@@ -201,6 +205,10 @@ A stdio client attaches read-only to a running endpoint's state:
 ./bin/agentstatus serve --stdio --attach agent-demo --stdio-level 3 --runtime-dir ./run
 ```
 
+The attachment also supports resource subscriptions; it receives snapshot
+version and change-key updates from the endpoint over its private local status
+socket, so notifications are event-driven rather than polled.
+
 The endpoint persists its last non-sensitive snapshot to the runtime directory
 (owner-only, at most every 5 seconds) and reloads it on start, so a restarted
 endpoint does not lose progress or runtime information. Sensitive data is
@@ -208,6 +216,104 @@ kept in memory only and is never written to disk or logged. Once the agent is
 gone and the registration's retention period (default 24 hours) has passed,
 the endpoint exits; while it runs it keeps answering with the frozen `gone`
 snapshot.
+
+### Resource subscriptions (M5 S0-S4)
+
+The endpoint advertises `resources.subscribe` with
+`resources.listChanged: false` when subscriptions are enabled (the default).
+Clients call `resources/subscribe` and `resources/unsubscribe` for
+`status://self`; any other URI gets the MCP resource-not-found error (-32002).
+Subscribe is idempotent per session, unsubscribe is idempotent, a subscribe at
+level 0 gets the same refusal as a level-0 read, and both require at least
+level 1. A policy backend that does not implement re-authorization logs a
+configuration warning and refuses subscribe requests.
+
+Notifications use the standard content-free payload:
+
+```json
+{"jsonrpc":"2.0","method":"notifications/resources/updated",
+ "params":{"uri":"status://self"}}
+```
+
+The client calls `resources/read` to obtain the snapshot; that read is
+authenticated and filtered at the caller's level as usual. Change detection is
+computed per level from the read path's own projection with volatile fields
+excluded (`availability.heartbeat_age_ms`, `progress.last_progress_age_ms`,
+`runtime.rss_bytes`) and a hidden heartbeat band (`fresh`, `stale`, `lost`)
+included for level 2 and above. A change visible only to a higher level never
+notifies a lower-level subscriber.
+
+Coalescing is a leading edge plus a single trailing edge with a minimum of one
+second between sends measured from the start of a send (`>=` at the boundary).
+Bursts are merged and a burst returning to the last-notified state sends
+nothing. There is no notification at subscribe time. The send interval is
+configurable from 1 s to 60 s and cannot go below 1 s.
+
+Re-authorization runs before every send, at the authorization deadline, on a
+policy change (roster install, fork state, token reload) and on a 15 s sweep
+that catches wall-clock jumps. A credential failure never falls back to the
+role baseline. When the level drops to 0 (for example the credential reaches
+`not_after + skew`, is revoked, the roster expires or enters fork state, or a
+static token entry is deleted), the subscription is removed at once, a
+best-effort closing notification is sent with
+`params._meta["agentstatus/subscription"] = "closed"` (no reason is sent on the
+wire; the reason is logged with the principal and subscription id), and the
+MCP session is closed after a 2 s grace period. Later requests with that
+session id get HTTP 404.
+
+Sessions are bound to their initializing principal; the same principal may
+present a different credential on later requests, and no other principal can
+reuse the session id (GET and POST both get 404). Notifications go on the
+standalone Streamable HTTP GET stream, or over stdio for local attach. The
+endpoint uses no event store; a dropped stream does not end the session, and
+notifications while no stream is open are skipped rather than buffered (the
+client re-reads on reconnect). A client whose stream write blocks longer than
+the send-block maximum is closed as a slow consumer.
+
+Idle sessions (no request and no open stream) are closed after the idle
+timeout. Session disconnects (DELETE, idle timeout, slow consumer, level-0
+closure or stdio EOF) remove the subscription. An endpoint restart invalidates
+all session ids: clients get 404 and must initialize and subscribe again.
+
+The defaults and configurable limits are:
+
+| Setting | JSON key under `subscriptions` | Flag | Default | Range |
+|---|---|---|---|---|
+| Enable subscriptions | `enabled` | `--subscriptions-enabled` | `true` | bool |
+| Minimum send interval | `min_interval` | `--subscription-min-interval` | `1s` | 1s-60s |
+| Subscribed sessions per principal | `max_subscriptions_per_principal` | `--max-subscriptions-per-principal` | `4` | 1-64 |
+| Subscriptions per endpoint | `max_subscriptions_per_endpoint` | `--max-subscriptions-per-endpoint` | `256` | 1-4096 |
+| MCP sessions per endpoint | `max_sessions` | `--max-sessions` | `512` | 1-8192 |
+| Idle session timeout | `idle_timeout` | `--session-idle-timeout` | `10m` | 1m-24h |
+| Maximum blocked send | `max_send_block` | `--max-send-block` | `10s` | 1s-60s |
+| Notification workers | `workers` | `--notify-workers` | `8` | positive |
+
+`enabled: false` removes the subscribe capability and makes
+`resources/subscribe` return method not found. Exceeding the per-principal or
+per-endpoint subscription caps returns JSON-RPC error -32000 with message
+`subscription limit reached` and creates no state. A new `initialize` beyond
+the session cap is refused with HTTP 503 and `Retry-After: 5`.
+
+In a serve JSON config the settings live under `subscriptions`:
+
+```json
+{
+  "agent_id": "agent-demo",
+  "subscriptions": {
+    "enabled": true,
+    "min_interval": "1s",
+    "max_subscriptions_per_principal": 4,
+    "max_subscriptions_per_endpoint": 256,
+    "max_sessions": 512,
+    "idle_timeout": "10m",
+    "max_send_block": "10s",
+    "workers": 8
+  }
+}
+```
+
+They can also be set on a static supervisor registration under the same
+`subscriptions` key; `serve` flags override config file values.
 
 ### Supervisor behaviour
 

@@ -451,6 +451,11 @@ type Store struct {
 
 	avail   Availability
 	version uint64
+	changes chan struct{}
+
+	keys        [5][32]byte
+	keysVersion uint64
+	keysSet     bool
 }
 
 // NewStore creates a store with M1 defaults for zero duration fields.
@@ -475,6 +480,7 @@ func NewStore(cfg Config) *Store {
 		cfg:      cfg,
 		now:      cfg.Now,
 		red:      red,
+		changes:  make(chan struct{}),
 		withheld: make(map[string]struct{}),
 		avail: Availability{
 			Effective: StateUnknown,
@@ -493,6 +499,28 @@ func (s *Store) Version() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.version
+}
+
+// bumpVersionLocked increments the snapshot version and wakes every watcher.
+// s.mu must be held.
+func (s *Store) bumpVersionLocked() {
+	s.version++
+	if s.changes != nil {
+		close(s.changes)
+	}
+	s.changes = make(chan struct{})
+}
+
+// ChangeNotify returns a channel that is closed the next time the snapshot
+// version advances. Callers should read Version after obtaining the channel
+// and wait on the channel in a loop to avoid missing a change.
+func (s *Store) ChangeNotify() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changes == nil {
+		s.changes = make(chan struct{})
+	}
+	return s.changes
 }
 
 func (s *Store) inputsLocked(now time.Time) Inputs {
@@ -541,9 +569,17 @@ func (s *Store) refreshLocked(now time.Time) bool {
 		s.avail.HangSuspected = ev.HangSuspected
 		changed = true
 	}
+	oldBand := HeartbeatBand(s.avail.HeartbeatAgeMS, s.cfg.StaleAfter, s.cfg.LostAfter)
+	newBand := HeartbeatBand(ev.HeartbeatAgeMS, s.cfg.StaleAfter, s.cfg.LostAfter)
+	if oldBand != newBand {
+		// The heartbeat age itself is volatile, but the derived band is part of
+		// the level >= 2 change key. Publish band transitions as new versions
+		// even when the effective availability state is unchanged.
+		changed = true
+	}
 	s.avail.HeartbeatAgeMS = ev.HeartbeatAgeMS
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 	return changed
 }
@@ -635,7 +671,7 @@ func (s *Store) SetProcess(pid int, startTime string, startedAt time.Time) {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -730,7 +766,7 @@ func (s *Store) applyRuntimeInfoLocked(rt Runtime) {
 	if s.gone {
 		setExit()
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return
 	}
@@ -774,7 +810,7 @@ func (s *Store) applyRuntimeInfoLocked(rt Runtime) {
 	}
 	setExit()
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -816,7 +852,7 @@ func (s *Store) SetProgress(p Progress) {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -918,7 +954,7 @@ func (s *Store) SetConversationSummary(text string) IngestResult {
 			changed = true
 		}
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return IngestRedactionRejected
 	}
@@ -934,7 +970,7 @@ func (s *Store) SetConversationSummary(text string) IngestResult {
 			changed = true
 		}
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return IngestAccepted
 	}
@@ -947,7 +983,7 @@ func (s *Store) SetConversationSummary(text string) IngestResult {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 	return IngestAccepted
 }
@@ -981,7 +1017,7 @@ func (s *Store) SetWorkItems(items []string) IngestResult {
 			changed = true
 		}
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return IngestRedactionRejected
 	}
@@ -997,7 +1033,7 @@ func (s *Store) SetWorkItems(items []string) IngestResult {
 			changed = true
 		}
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return IngestAccepted
 	}
@@ -1011,7 +1047,7 @@ func (s *Store) SetWorkItems(items []string) IngestResult {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 	return IngestAccepted
 }
@@ -1038,7 +1074,7 @@ func (s *Store) SetOperator(name string) IngestResult {
 			changed = true
 		}
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return IngestRedactionRejected
 	}
@@ -1054,7 +1090,7 @@ func (s *Store) SetOperator(name string) IngestResult {
 			changed = true
 		}
 		if changed {
-			s.version++
+			s.bumpVersionLocked()
 		}
 		return IngestAccepted
 	}
@@ -1067,7 +1103,7 @@ func (s *Store) SetOperator(name string) IngestResult {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 	return IngestAccepted
 }
@@ -1130,7 +1166,7 @@ func (s *Store) RedactRuntimeForIngestion(rt Runtime) (Runtime, []string) {
 		}
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 	return rt, rejectedPaths
 }
@@ -1240,7 +1276,7 @@ func (s *Store) Heartbeat(h Heartbeat) {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -1283,7 +1319,7 @@ func (s *Store) ObserveProcess(obs ProcessObservation, observedStart string, at 
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
@@ -1321,7 +1357,7 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 			v := *signal
 			s.runtime.Signal = &v
 		}
-		s.version++
+		s.bumpVersionLocked()
 		return
 	}
 	changed := false
@@ -1336,7 +1372,7 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 		changed = true
 	}
 	if changed {
-		s.version++
+		s.bumpVersionLocked()
 	}
 }
 
