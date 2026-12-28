@@ -87,7 +87,16 @@ func syntheticKey(t *testing.T, label string) (ed25519.PrivateKey, ed25519.Publi
 	return kp.Private, kp.Public
 }
 
-func newRosterHTTPFixture(t *testing.T) (*policy.RosterProvider, map[string]rosterIdentity, string, time.Time) {
+type rosterHTTPFixture struct {
+	provider   *policy.RosterProvider
+	ids        map[string]rosterIdentity
+	aud        string
+	now        time.Time
+	rosterPath string
+	coordPriv  ed25519.PrivateKey
+}
+
+func newRosterHTTPFixtureFull(t *testing.T) *rosterHTTPFixture {
 	t.Helper()
 	fixedNow, _ := roster.ParseTimestamp("2027-01-15T12:00:00Z")
 	issued := fixedNow.Add(-5 * 24 * time.Hour)
@@ -176,7 +185,20 @@ func newRosterHTTPFixture(t *testing.T) (*policy.RosterProvider, map[string]rost
 		"level3":     {name: "node-b", priv: nodeBPriv, cred: ""},
 		"level4":     {name: "node-b", priv: nodeBPriv, cred: "cred-hold-ok"},
 	}
-	return provider, ids, "agent-build@node-a.example.net", fixedNow
+	return &rosterHTTPFixture{
+		provider:   provider,
+		ids:        ids,
+		aud:        "agent-build@node-a.example.net",
+		now:        fixedNow,
+		rosterPath: rosterPath,
+		coordPriv:  coordPriv,
+	}
+}
+
+func newRosterHTTPFixture(t *testing.T) (*policy.RosterProvider, map[string]rosterIdentity, string, time.Time) {
+	t.Helper()
+	f := newRosterHTTPFixtureFull(t)
+	return f.provider, f.ids, f.aud, f.now
 }
 
 func connectRosterHTTP(t *testing.T, url string, rt *rosterSigningRoundTripper) *mcp.ClientSession {

@@ -14,6 +14,7 @@ type Binding struct {
 	Backend   string   // "roster" | "static" | "local"
 	Principal string   // node id or token name
 	Cred      string   // roster credential id, "" if none
+	Key       string   // roster node public key that authenticated the request
 	TokenHash [32]byte // static backend only; already stored in the token file
 }
 
@@ -47,6 +48,7 @@ func (p *RosterProvider) BindingFor(principal Principal) (Binding, bool) {
 		Backend:   "roster",
 		Principal: b.node,
 		Cred:      b.cred,
+		Key:       b.key,
 	}, true
 }
 
@@ -140,6 +142,15 @@ func (p *RosterProvider) Reauthorize(ctx context.Context, b Binding, agentID str
 	node, ok := snap.NodeByID(b.Principal)
 	if !ok {
 		return fail(p.makeAuthError("unknown_node", 401, 0, "node is not in the roster"))
+	}
+	if b.Key == "" {
+		return fail(p.makeAuthError("malformed_auth", 401, 0, "recorded node key is missing"))
+	}
+	if _, revoked := snap.RevokedKey(b.Key); revoked {
+		return fail(p.makeAuthError("revoked_key", 401, 0, "recorded node key is revoked"))
+	}
+	if b.Key != node.Key {
+		return fail(p.makeAuthError("bad_signature", 401, 0, "recorded node key is not the current node key"))
 	}
 	if _, revoked := snap.RevokedKey(node.Key); revoked {
 		return fail(p.makeAuthError("revoked_key", 401, 0, "node key is revoked"))

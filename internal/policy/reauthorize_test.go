@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +13,19 @@ import (
 
 	"github.com/mmini-bot/agentstatus/internal/roster"
 )
+
+func rosterBinding(t *testing.T, p *RosterProvider, principal, cred string) Binding {
+	t.Helper()
+	snap, err := p.CurrentSnapshot()
+	if err != nil {
+		t.Fatalf("CurrentSnapshot: %v", err)
+	}
+	node, ok := snap.NodeByID(principal)
+	if !ok {
+		t.Fatalf("node %q missing from snapshot", principal)
+	}
+	return Binding{Backend: "roster", Principal: principal, Cred: cred, Key: node.Key}
+}
 
 func resignFixtureRoster(t *testing.T, mutate func(*roster.Roster)) []byte {
 	t.Helper()
@@ -60,7 +74,7 @@ func TestF7RosterDeadlineBoundaryAgreementAndReauthorizeChecks(t *testing.T) {
 	if !deadline.Equal(snap.IssuedAt().Add(10*24*time.Hour + env.cfg.Skew)) {
 		t.Fatalf("unexpected credential deadline %v", deadline)
 	}
-	binding := Binding{Backend: "roster", Principal: "node-c", Cred: "cred-read-1"}
+	binding := rosterBinding(t, env.provider, "node-c", "cred-read-1")
 
 	// At deadline - 1s both a fresh signed request and re-authorization agree
 	// on level 2.
@@ -74,7 +88,7 @@ func TestF7RosterDeadlineBoundaryAgreementAndReauthorizeChecks(t *testing.T) {
 	if !d.Until.Equal(deadline) {
 		t.Fatalf("request path deadline = %v, want %v", d.Until, deadline)
 	}
-	if got, ok := env.provider.BindingFor(p); !ok || got.Principal != binding.Principal || got.Cred != binding.Cred {
+	if got, ok := env.provider.BindingFor(p); !ok || got.Principal != binding.Principal || got.Cred != binding.Cred || got.Key != binding.Key {
 		t.Fatalf("BindingFor = %+v ok=%v, want %+v", got, ok, binding)
 	}
 	rp, rd, rerr := env.provider.Reauthorize(ctx, binding, "agent-build", before)
@@ -113,7 +127,7 @@ func TestF7RosterDeadlineBoundaryAgreementAndReauthorizeChecks(t *testing.T) {
 	}
 	requireAuthCode(t, uerr, "unknown_node", 401)
 	// Role baseline without credential gives level 3 for node-b.
-	base := Binding{Backend: "roster", Principal: "node-b"}
+	base := rosterBinding(t, env.provider, "node-b", "")
 	bp, bd2, berr2 := env.provider.Reauthorize(ctx, base, "agent-build", normal)
 	if berr2 != nil || bd2.Level != LevelRuntime || !bp.NotAfter.IsZero() {
 		t.Fatalf("role baseline reauth: principal=%+v decision=%+v err=%v", bp, bd2, berr2)
@@ -122,14 +136,14 @@ func TestF7RosterDeadlineBoundaryAgreementAndReauthorizeChecks(t *testing.T) {
 		t.Fatalf("role baseline deadline = %v, want roster end+skew %v", bd2.Until, snap.NotAfter().Add(env.cfg.Skew))
 	}
 	// Holder credential succeeds with holder standing.
-	hold := Binding{Backend: "roster", Principal: "node-b", Cred: "cred-hold-ok"}
+	hold := rosterBinding(t, env.provider, "node-b", "cred-hold-ok")
 	hp, hd, herr := env.provider.Reauthorize(ctx, hold, "agent-build", normal)
 	if herr != nil || hd.Level != LevelHolder || !hp.Holder {
 		t.Fatalf("holder reauth: principal=%+v decision=%+v err=%v", hp, hd, herr)
 	}
 	// Hold credential without holder standing fails closed and never falls
 	// back to a role baseline.
-	badHold := Binding{Backend: "roster", Principal: "node-c", Cred: "cred-hold-no-holder"}
+	badHold := rosterBinding(t, env.provider, "node-c", "cred-hold-no-holder")
 	_, bhd, bherr := env.provider.Reauthorize(ctx, badHold, "agent-build", normal)
 	if bherr == nil || bhd.Level != LevelNone {
 		t.Fatalf("holder without standing reauth: decision=%+v err=%v", bhd, bherr)
@@ -143,7 +157,7 @@ func TestF7RosterDeadlineBoundaryAgreementAndReauthorizeChecks(t *testing.T) {
 func TestF8F9F10RosterInstallReloadScopeAndFork(t *testing.T) {
 	ctx := context.Background()
 	env := newRosterTestEnv(t, nil)
-	binding := Binding{Backend: "roster", Principal: "node-c", Cred: "cred-read-1"}
+	binding := rosterBinding(t, env.provider, "node-c", "cred-read-1")
 	now := rosterTestNow(t)
 	env.now = &now
 	gen0, wait0 := env.provider.Changes()
@@ -197,7 +211,7 @@ func TestF8F9F10RosterInstallReloadScopeAndFork(t *testing.T) {
 	})
 	env2 := newRosterTestEnv(t, operate)
 	env2.now = &now
-	b2 := Binding{Backend: "roster", Principal: "node-c", Cred: "cred-read-1"}
+	b2 := rosterBinding(t, env2.provider, "node-c", "cred-read-1")
 	_, d, err = env2.provider.Reauthorize(ctx, b2, "agent-build", now)
 	if err != nil || d.Level != LevelRuntime {
 		t.Fatalf("operate credential reauth: decision=%+v err=%v", d, err)
@@ -265,6 +279,92 @@ func TestF8F9F10RosterInstallReloadScopeAndFork(t *testing.T) {
 		t.Fatalf("fork-state reauth: decision=%+v err=%v", d, err)
 	}
 	requireAuthCode(t, err, "roster_fork", 401)
+}
+
+func TestRosterReauthorizeNodeKeyRotationAndMissingKey(t *testing.T) {
+	ctx := context.Background()
+	env := newRosterTestEnv(t, nil)
+	now := rosterTestNow(t)
+	env.now = &now
+	oldBinding := rosterBinding(t, env.provider, "node-c", "cred-read-1")
+	snap, err := env.provider.CurrentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldNode, ok := snap.NodeByID("node-c")
+	if !ok {
+		t.Fatal("node-c missing from snapshot")
+	}
+	oldKey := oldNode.Key
+
+	// The unchanged key keeps working.
+	_, d, err := env.provider.Reauthorize(ctx, oldBinding, "agent-build", now)
+	if err != nil || d.Level != LevelProgress {
+		t.Fatalf("unchanged-key reauth: decision=%+v err=%v", d, err)
+	}
+	req := makeSignedRequest(t, signedReqOpts{node: "node-c", cred: "cred-read-1", ts: now})
+	principal, _, err := env.provider.VerifyRequest(ctx, req, LevelPresence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := env.provider.BindingFor(principal); !ok || got.Key != oldKey {
+		t.Fatalf("BindingFor key = %q ok=%v, want %q", got.Key, ok, oldKey)
+	}
+
+	// A missing recorded key fails closed.
+	missing := oldBinding
+	missing.Key = ""
+	_, md, merr := env.provider.Reauthorize(ctx, missing, "agent-build", now)
+	if merr == nil || md.Level != LevelNone {
+		t.Fatalf("missing-key reauth: decision=%+v err=%v", md, merr)
+	}
+	requireAuthCode(t, merr, "malformed_auth", 401)
+
+	// A recorded key that is not the node's current key fails closed.
+	wrong := Binding{Backend: "roster", Principal: "node-c", Cred: "cred-read-1", Key: rosterBinding(t, env.provider, "node-b", "").Key}
+	_, wd, werr := env.provider.Reauthorize(ctx, wrong, "agent-build", now)
+	if werr == nil || wd.Level != LevelNone {
+		t.Fatalf("wrong-key reauth: decision=%+v err=%v", wd, werr)
+	}
+	requireAuthCode(t, werr, "bad_signature", 401)
+
+	// Rotate node-c to a new key and revoke the old key in the next roster.
+	seed := sha256.Sum256([]byte("agentstatus-m6b-rotated-node-c"))
+	kp, err := roster.KeyPairFromSeed(seed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey := roster.PublicKeyText(kp.Public)
+	rotatedBytes := resignFixtureRoster(t, func(r *roster.Roster) {
+		r.Seq = 2
+		r.IssuedAt = r.IssuedAt.Add(time.Hour)
+		for i := range r.Nodes {
+			if r.Nodes[i].ID == "node-c" {
+				r.Nodes[i].Key = newKey
+			}
+		}
+		r.RevokedKeys = append(r.RevokedKeys, roster.RevokedKey{Key: oldKey, Seq: 2})
+	})
+	if err := os.WriteFile(env.rosterPath, rotatedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.provider.Reload(); err != nil {
+		t.Fatalf("Reload rotated roster: %v", err)
+	}
+
+	// The old-key binding is revoked and closes at level 0.
+	_, rd, rerr := env.provider.Reauthorize(ctx, oldBinding, "agent-build", now)
+	if rerr == nil || rd.Level != LevelNone {
+		t.Fatalf("rotated old-key reauth: decision=%+v err=%v", rd, rerr)
+	}
+	requireAuthCode(t, rerr, "revoked_key", 401)
+
+	// A binding recorded with the new current key keeps working.
+	newBinding := Binding{Backend: "roster", Principal: "node-c", Cred: "cred-read-1", Key: newKey}
+	_, nd, nerr := env.provider.Reauthorize(ctx, newBinding, "agent-build", now)
+	if nerr != nil || nd.Level != LevelProgress {
+		t.Fatalf("rotated new-key reauth: decision=%+v err=%v", nd, nerr)
+	}
 }
 
 func staticBinding(t *testing.T, p *StaticTokens, token, agentID string) Binding {

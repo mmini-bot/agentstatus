@@ -683,6 +683,9 @@ func (v *Verifier) accept(data []byte, checkValidity bool) (*Snapshot, error) {
 		return nil, err
 	}
 	v.Current = snap
+	if v.credExpiry == nil {
+		v.credExpiry = make(map[string]time.Time)
+	}
 	for _, c := range r.Credentials {
 		v.credExpiry[c.ID] = c.NotAfter
 	}

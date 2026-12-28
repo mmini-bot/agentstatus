@@ -626,7 +626,10 @@ The endpoint transport rules come from section 6 of the roster specification:
   External TLS listeners accept only explicitly authorized authorities from
   `allowed_hosts` (or `allowed_authorities`) and authorized origins from
   `allowed_origins`; roster-backed endpoints also authorize the owning node's
-  roster `listen` authority.
+  roster `listen` authority. Allowed hosts are read once at endpoint startup,
+  including the owning node's roster `listen` authority from the current
+  roster snapshot; changing `allowed_hosts` or the node's `listen` authority
+  requires restarting the endpoint.
 - Configuring TLS without a listen address, or binding a non-loopback listener
   without TLS, is a startup error and nothing is left listening.
 

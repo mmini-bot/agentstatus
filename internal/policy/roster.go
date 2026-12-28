@@ -183,6 +183,7 @@ type rosterAuthBinding struct {
 	node    string
 	aud     string
 	cred    string
+	key     string
 	hasCred bool
 	nonce   string
 	snap    *roster.Snapshot
@@ -1007,6 +1008,7 @@ func (p *RosterProvider) Authenticate(ctx context.Context, r *Request) (Principa
 		node:    parsed.node,
 		aud:     parsed.aud,
 		cred:    parsed.cred,
+		key:     node.Key,
 		hasCred: parsed.hasCred,
 		nonce:   parsed.nonce,
 		snap:    snap,

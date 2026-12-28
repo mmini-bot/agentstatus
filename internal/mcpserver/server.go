@@ -37,6 +37,9 @@ const (
 	MCPPath = "/mcp"
 	// maxRequestBodyBytes matches the SDK's default request body limit.
 	maxRequestBodyBytes = 4 << 20
+	// defaultRequestBodyReadTimeout bounds reading a request body so a slow
+	// client cannot hold a connection indefinitely.
+	defaultRequestBodyReadTimeout = 10 * time.Second
 )
 
 // SnapshotStore supplies the unfiltered status snapshot. *endpoint.Store is
@@ -69,6 +72,10 @@ type Config struct {
 	// AllowedOrigins lists explicit external origin URLs accepted in the
 	// Origin header when AllowNonLoopback is true.
 	AllowedOrigins []string
+	// RequestBodyReadTimeout bounds how long reading one request body may
+	// take. Zero selects the default of 10 seconds; a negative value disables
+	// the bound.
+	RequestBodyReadTimeout time.Duration
 
 	// Resource subscription configuration. Zero values select the design
 	// defaults; subscriptions are enabled unless DisableSubscriptions is set.
@@ -132,8 +139,9 @@ type Service struct {
 	http     *mcp.StreamableHTTPHandler
 	settings subscriptionSettings
 
-	allowedHosts   []endpointAuthority
-	allowedOrigins []allowedOrigin
+	allowedHosts       []endpointAuthority
+	allowedOrigins     []allowedOrigin
+	requestBodyTimeout time.Duration
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -189,14 +197,21 @@ func New(cfg Config) (*Service, error) {
 	if clock == nil {
 		clock = notifier.SystemClock
 	}
+	bodyTimeout := cfg.RequestBodyReadTimeout
+	if bodyTimeout == 0 {
+		bodyTimeout = defaultRequestBodyReadTimeout
+	} else if bodyTimeout < 0 {
+		bodyTimeout = 0
+	}
 	s := &Service{
-		cfg:          cfg,
-		logger:       logger,
-		maxLevel:     maxLevel,
-		settings:     settings,
-		allowedHosts: parseEndpointAuthorities(authorities),
-		clock:        clock,
-		admissions:   make(map[string]*sessionAdmission),
+		cfg:                cfg,
+		logger:             logger,
+		maxLevel:           maxLevel,
+		settings:           settings,
+		allowedHosts:       parseEndpointAuthorities(authorities),
+		requestBodyTimeout: bodyTimeout,
+		clock:              clock,
+		admissions:         make(map[string]*sessionAdmission),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.sessions = newSessionManager(s, settings.maxSessions, settings.idleTimeout)
@@ -715,20 +730,39 @@ func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, cap
 	if r.Body == nil {
 		return nil, sha256.Sum256(nil), 0, true
 	}
+	var rc *http.ResponseController
+	deadlineSet := false
+	if s.requestBodyTimeout > 0 {
+		rc = http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(s.requestBodyTimeout)); err == nil {
+			deadlineSet = true
+		}
+	}
 	lr := http.MaxBytesReader(w, r.Body, int64(limit))
 	data, err := io.ReadAll(lr)
 	if err != nil {
+		if deadlineSet {
+			// Keep the read deadline expired so the server does not block
+			// draining an unread slow body after the handler returns.
+			_ = rc.SetReadDeadline(time.Now())
+		}
 		var mbe *http.MaxBytesError
+		var ne net.Error
 		if errors.As(err, &mbe) {
 			if rosterBackend {
 				writePolicyRefusal(w, "body_too_large", http.StatusRequestEntityTooLarge, 0)
 			} else {
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			}
+		} else if errors.As(err, &ne) && ne.Timeout() {
+			http.Error(w, "request body read timeout", http.StatusRequestTimeout)
 		} else {
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
 		}
 		return nil, [32]byte{}, 0, false
+	}
+	if deadlineSet {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	_ = lr.Close()
 	r.Body = io.NopCloser(bytes.NewReader(data))

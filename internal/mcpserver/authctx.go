@@ -25,6 +25,7 @@ type authInfoWire struct {
 	Until       time.Time `json:"until"`
 	Backend     string    `json:"backend"`
 	Cred        string    `json:"cred"`
+	Key         string    `json:"key"`
 	Audience    string    `json:"audience"`
 	TokenHash   []byte    `json:"token_hash"`
 }
@@ -38,6 +39,7 @@ func encodeAuthInfo(info authInfo) string {
 		Until:       info.until,
 		Backend:     info.binding.Backend,
 		Cred:        info.binding.Cred,
+		Key:         info.binding.Key,
 		TokenHash:   append([]byte(nil), info.binding.TokenHash[:]...),
 	}
 	data, err := json.Marshal(w)
@@ -71,6 +73,7 @@ func decodeAuthInfo(s string) (authInfo, bool) {
 			Backend:   w.Backend,
 			Principal: w.PrincipalID,
 			Cred:      w.Cred,
+			Key:       w.Key,
 			TokenHash: hash,
 		},
 	}

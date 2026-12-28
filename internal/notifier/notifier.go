@@ -33,6 +33,7 @@ type Binding struct {
 	Backend   string
 	Principal string
 	Cred      string
+	Key       string
 	TokenHash [32]byte
 }
 

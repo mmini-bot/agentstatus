@@ -84,3 +84,32 @@ func TestSnapshotLookupsIncludePins(t *testing.T) {
 		t.Fatalf("NodePins = %v, %v", pins, ok)
 	}
 }
+
+func TestVerifierWithoutNewVerifierAcceptsCredentialRoster(t *testing.T) {
+	root := filepath.Join("..", "testdata", "roster")
+	anchorData, err := os.ReadFile(filepath.Join(root, "anchor.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor, err := roster.ParseAnchor(anchorData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := os.ReadFile(filepath.Join(root, "roster", "001-valid", "candidate.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+	v := &roster.Verifier{
+		Anchor: anchor,
+		Now:    func() time.Time { return now },
+	}
+	if _, err := v.Accept(candidate); err != nil {
+		t.Fatalf("Accept with zero-value Verifier: %v", err)
+	}
+	want := time.Date(2027, 2, 9, 0, 0, 0, 0, time.UTC)
+	got, ok := v.CredentialLastNotAfter("cred-ops-1")
+	if !ok || !got.Equal(want) {
+		t.Fatalf("CredentialLastNotAfter = %v, %v; want %v, true", got, ok, want)
+	}
+}

@@ -244,6 +244,8 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 					return nil, err
 				}
 				if node, ok := snap.NodeByID(cfg.ResolveNodeID()); ok && node.HasListen {
+					// The allowed hosts list is captured once at startup;
+					// later roster listen changes require a restart.
 					allowedAuthorities = append(allowedAuthorities, node.Listen)
 				}
 			}

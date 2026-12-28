@@ -300,6 +300,7 @@ func (s *Service) reauthorizeSubscription(b notifier.Binding, wall time.Time) no
 			Backend:   b.Backend,
 			Principal: b.Principal,
 			Cred:      b.Cred,
+			Key:       b.Key,
 			TokenHash: b.TokenHash,
 		}
 		p, d, err = r.Reauthorize(ctx, pb, s.cfg.AgentID, policyNow)
@@ -420,6 +421,7 @@ func (s *Service) handleSubscribe(ctx context.Context, req *mcp.SubscribeRequest
 		Backend:   b.Backend,
 		Principal: b.Principal,
 		Cred:      b.Cred,
+		Key:       b.Key,
 		TokenHash: b.TokenHash,
 	}
 	if nb.Principal == "" {
