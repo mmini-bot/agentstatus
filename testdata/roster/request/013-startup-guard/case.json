@@ -1,0 +1,16 @@
+{
+  "description": "ts earlier than started_at, within skew: stale_timestamp.",
+  "now": "2027-01-15T12:00:00Z",
+  "started_at": "2027-01-15T11:59:40Z",
+  "steps": [
+    {
+      "expect": {
+        "error": "stale_timestamp",
+        "level": 0,
+        "status": 401
+      },
+      "request": "step-1.http",
+      "required_level": 2
+    }
+  ]
+}

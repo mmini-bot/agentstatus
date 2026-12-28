@@ -50,6 +50,8 @@ func realMain(args []string) int {
 			return 2
 		}
 		return tokenNewCLI(args[2:])
+	case "roster":
+		return rosterCLI(args[1:])
 	case "help", "-h", "--help":
 		printTopUsage(os.Stdout)
 		return 0
@@ -67,10 +69,13 @@ func printTopUsage(w *os.File) {
   agentstatus supervise [flags]
   agentstatus register [flags]
   agentstatus token new [flags]
+  agentstatus roster <command> [flags]
 
 M2 provides the local wrapper, a standalone per-agent endpoint (serve), the
 per-host supervisor (supervise), dynamic registration (register), and the
-adapter socket protocol.
+adapter socket protocol. M4 adds the roster policy backend and roster helper
+commands (keygen, init, node/agent/holder/cred/key commands, sign, verify,
+list, export-anchor, vectors).
 `)
 }
 

@@ -1,0 +1,7 @@
+{
+  "description": "A revoked key from prev.json is missing: revocation_dropped.",
+  "error": "revocation_dropped",
+  "now": "2027-01-15T12:00:00Z",
+  "result": "refuse",
+  "started_at": "2027-01-15T11:00:00Z"
+}

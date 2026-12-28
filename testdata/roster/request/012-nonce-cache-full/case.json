@@ -1,0 +1,28 @@
+{
+  "config_override": {
+    "nonce_per_node_capacity": 1
+  },
+  "description": "Per-node quota 1: two distinct nonces; second gives nonce_cache_full, 503.",
+  "now": "2027-01-15T12:00:00Z",
+  "started_at": "2027-01-15T11:00:00Z",
+  "steps": [
+    {
+      "expect": {
+        "error": null,
+        "level": 2,
+        "status": 200
+      },
+      "request": "step-1.http",
+      "required_level": 2
+    },
+    {
+      "expect": {
+        "error": "nonce_cache_full",
+        "level": 0,
+        "status": 503
+      },
+      "request": "step-2.http",
+      "required_level": 2
+    }
+  ]
+}

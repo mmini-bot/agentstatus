@@ -90,6 +90,11 @@ type Principal struct {
 	boundHash       [32]byte
 	boundGeneration uint64
 	bound           bool
+
+	// Authentication binding for the roster backend. Authorize re-evaluates
+	// audience, credential validity, scope, revocation and holder standing
+	// against the current roster snapshot on every request.
+	rosterBinding *rosterAuthBinding
 }
 
 // Decision is the result of authorizing a principal for one agent.
@@ -101,10 +106,14 @@ type Decision struct {
 
 // Request is the subset of an incoming request passed to policy providers.
 type Request struct {
-	Method   string
-	Path     string
+	Method string
+	Path   string
+	// Query is the raw query string without the leading '?', exactly as sent.
+	Query    string
 	Headers  http.Header
 	BodyHash [32]byte
+	// BodySize is the number of raw body bytes hashed into BodyHash.
+	BodySize int
 	Audience string
 }
 
@@ -119,6 +128,29 @@ type PolicyProvider interface {
 	Authenticate(ctx context.Context, r *Request) (Principal, error)
 	// Authorize maps a principal to a level for this agent.
 	Authorize(ctx context.Context, p Principal, agentID string) (Decision, error)
+}
+
+// Capabilities describes optional policy backend behavior so callers do not
+// infer it incidentally from unrelated interface methods.
+type Capabilities struct {
+	// Roster marks a roster-backed provider with request authentication rules.
+	Roster bool
+	// AuthoritativeCredentialWindow means the provider evaluates credential
+	// validity including skew itself and the transport must not add a second
+	// wall-clock expiry check.
+	AuthoritativeCredentialWindow bool
+	// RequireNonZeroLevel means a successfully authenticated roster request
+	// with effective level 0 is refused at the HTTP layer.
+	RequireNonZeroLevel bool
+	// MaxBodyBytes is the request body buffer limit in bytes, or zero for the
+	// transport default.
+	MaxBodyBytes int
+}
+
+// CapabilityProvider is implemented by policy backends that declare explicit
+// capabilities. Providers without it use zero capabilities.
+type CapabilityProvider interface {
+	Capabilities() Capabilities
 }
 
 // EnforceInvariants applies the endpoint-wide permission invariants to a

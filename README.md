@@ -5,9 +5,11 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M3 redaction and holder level implemented.** The design is in
-[`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md). Roster backends,
-subscriptions and TLS are later milestones.
+Status: **M4 part A roster policy backend and helper commands implemented.**
+The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md) and the
+roster wire format and request authentication specification is in
+[`docs/roster-spec.md`](docs/roster-spec.md). Subscriptions and TLS
+enforcement (part B) are later work.
 
 ## Shape of the design
 
@@ -32,6 +34,7 @@ agentstatus serve [flags]                        # standalone per-agent endpoint
 agentstatus supervise [flags]                    # per-host supervisor
 agentstatus register --agent-id <id> --pid <pid> # dynamic registration client
 agentstatus token new [flags]                    # static token generator
+agentstatus roster <command> [flags]             # roster helper commands
 ```
 
 ## Build
@@ -356,6 +359,69 @@ CI (`.github/workflows/ci.yml`) runs on `ubuntu-latest` with Go 1.26.x:
 `gofmt -l .` must be empty, then `go vet ./...`,
 `CGO_ENABLED=0 go build ./...` and `go test ./...` with `-mod=vendor` and the
 offline toolchain/vendor environment.
+
+## Roster-backed policy backend (M4 part A)
+
+The roster backend is specified in [`docs/roster-spec.md`](docs/roster-spec.md).
+Point a standalone endpoint at a signed roster, its canonical anchor, and the
+local node id:
+
+```sh
+./bin/agentstatus serve --agent-id agent-build --http 127.0.0.1:8080 \
+  --roster /etc/agentstatus/roster.json \
+  --roster-anchor /etc/agentstatus/anchor.json \
+  --node-id node-a
+```
+
+The same settings can be placed in the `serve` JSON config, either at the top
+level (`roster_file`, `anchor_file`, `node_id`, `scope_table`,
+`role_baseline`, `roster_skew`, `nonce_capacity`, `nonce_per_node_capacity`,
+`request_body_limit`) or in the `policy` object with `"backend": "roster"`.
+`scope_table` maps credential scope names to levels 0-4 (the defaults are
+`observe`=1, `read`=2, `operate`=3, `hold`=4); `role_baseline` maps role names
+to levels 0-3 (the default is empty and a mapping to level 4 is refused at
+startup). The roster file is reloaded when its modification time changes or on
+`SIGHUP`. Every HTTP request must carry one `AgentStatus-Auth` header; the
+audience is `<agent-id>@<host from the owning node listen address>`, and the
+body digest covers the raw request body.
+
+In part A, plain HTTP is temporarily allowed only on loopback for the roster
+backend so the endpoint can be exercised end to end. Non-loopback listeners
+are refused at startup; full TLS enforcement, including loopback TLS and
+certificate pinning, is the remaining part B work.
+
+Roster helper commands follow section 7.3 of the specification:
+
+```sh
+./bin/agentstatus roster keygen --out coord-1
+./bin/agentstatus roster keygen --out coord-2
+./bin/agentstatus roster keygen --out node-a
+./bin/agentstatus roster keygen --out node-b
+./bin/agentstatus roster keygen --out node-c
+./bin/agentstatus roster init --signing-key coord-1.pub --signing-key coord-2.pub --threshold 1 --out draft.json
+./bin/agentstatus roster node add --draft draft.json --id node-a \
+  --key node-a.pub --role agent-host --listen node-a.example.net:8443
+./bin/agentstatus roster node add --draft draft.json --id node-b --key node-b.pub --role operator
+./bin/agentstatus roster node add --draft draft.json --id node-c --key node-c.pub
+./bin/agentstatus roster agent add --draft draft.json --id agent-build --node node-a
+./bin/agentstatus roster holder add --draft draft.json --agent agent-build --node node-b
+./bin/agentstatus roster cred issue --draft draft.json --id cred-read-1 \
+  --node node-c --scope read --agent agent-build --valid-for 14d
+./bin/agentstatus roster cred issue --draft draft.json --id cred-old-1 \
+  --node node-c --scope observe --agent agent-build --valid-for 1d
+./bin/agentstatus roster cred revoke --draft draft.json --id cred-old-1
+./bin/agentstatus roster sign --draft draft.json --key coord-1.key \
+  --seq 1 --valid-for 30d --out roster.json
+./bin/agentstatus roster sign --roster roster.json --key coord-2.key --out roster2.json
+./bin/agentstatus roster export-anchor --roster roster.json --prev roster.json --out anchor.json
+./bin/agentstatus roster verify roster.json --anchor anchor.json
+./bin/agentstatus roster list roster.json --anchor anchor.json --kind agents
+```
+
+Private key files are written with mode 0600 and are never printed. JSON and
+command output go to stdout; diagnostics go to stderr. The synthetic test
+vectors for section 8 live in `testdata/roster/` and can be run with
+`agentstatus roster vectors testdata/roster`.
 
 ## Init system files
 

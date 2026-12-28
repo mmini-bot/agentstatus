@@ -1,0 +1,16 @@
+{
+  "description": "aud names a different agent on the same host: bad_audience.",
+  "now": "2027-01-15T12:00:00Z",
+  "started_at": "2027-01-15T11:00:00Z",
+  "steps": [
+    {
+      "expect": {
+        "error": "bad_audience",
+        "level": 0,
+        "status": 401
+      },
+      "request": "step-1.http",
+      "required_level": 2
+    }
+  ]
+}

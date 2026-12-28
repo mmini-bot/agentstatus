@@ -58,6 +58,25 @@ type Endpoint struct {
 	adapterMu      sync.Mutex
 	adapterGen     uint64
 	startedAtFixed bool
+
+	reloadPolicy func() error
+}
+
+func rosterLevelMap(in map[string]int) map[string]policy.Level {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]policy.Level, len(in))
+	for k, v := range in {
+		out[k] = policy.Level(v)
+	}
+	return out
+}
+
+const rosterBackendMarker = "roster-backend"
+
+func rosterMarkerPath(layout Layout) string {
+	return filepath.Join(layout.AgentDir, rosterBackendMarker)
 }
 
 // Start starts an endpoint: HTTP listener (unless StdioOnly), adapter socket,
@@ -68,6 +87,9 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	}
 	if err := cfg.DefaultConfig(); err != nil {
 		return nil, err
+	}
+	if cfg.StdioOnly && cfg.IsRosterBackend() {
+		return nil, fmt.Errorf("roster backend cannot serve unauthenticated fixed-level stdio")
 	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -81,6 +103,15 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		return nil, err
 	}
 	_ = os.Chmod(layout.AgentDir, 0o700)
+	if !cfg.StdioOnly && cfg.IsRosterBackend() {
+		// Part A keeps loopback plain HTTP for the roster backend so its HTTP
+		// path can be exercised end to end. Part B must enforce TLS 1.3 on
+		// every roster listener (including loopback) and certificate pinning;
+		// non-loopback listeners are already refused here and below.
+		if _, err := mcpserver.ValidateLoopbackListenAddr(cfg.Listen); err != nil {
+			return nil, fmt.Errorf("roster backend requires TLS: non-loopback listeners are refused in this part: %w", err)
+		}
+	}
 
 	lockFile, err := acquireFileLock(layout.LockFile)
 	if err != nil {
@@ -93,6 +124,21 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		}
 	}
 	_ = os.Remove(layout.RetentionMarker)
+
+	rosterMarker := ""
+	keepMarker := false
+	if cfg.IsRosterBackend() {
+		rosterMarker = rosterMarkerPath(layout)
+		if err := os.WriteFile(rosterMarker, []byte("roster\n"), 0o600); err != nil {
+			releaseLock()
+			return nil, fmt.Errorf("writing roster policy marker: %w", err)
+		}
+		defer func() {
+			if !keepMarker {
+				_ = os.Remove(rosterMarker)
+			}
+		}()
+	}
 
 	redactor, err := cfg.BuildRedactor()
 	if err != nil {
@@ -146,12 +192,41 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	}
 
 	var provider policy.PolicyProvider
-	if tf := cfg.ResolveTokenFile(); strings.TrimSpace(tf) != "" {
+	var reloadPolicy func() error
+	if cfg.IsRosterBackend() {
+		rc := policy.RosterConfig{
+			Path:                 cfg.ResolveRosterFile(),
+			AnchorPath:           cfg.ResolveAnchorFile(),
+			NodeID:               cfg.ResolveNodeID(),
+			AgentID:              cfg.AgentID,
+			Skew:                 cfg.ResolveRosterSkew().Std(),
+			ScopeTable:           rosterLevelMap(cfg.ResolveScopeTable()),
+			RoleBaseline:         rosterLevelMap(cfg.ResolveRoleBaseline()),
+			NonceCapacity:        cfg.ResolveNonceCapacity(),
+			NoncePerNodeCapacity: cfg.ResolveNoncePerNodeCapacity(),
+			BodyLimit:            cfg.ResolveRequestBodyLimit(),
+			StartedAt:            time.Now().UTC(),
+			Logger:               logger,
+			ForkStateFile:        filepath.Join(layout.AgentDir, "roster-fork.json"),
+			SuppressErrorCodes:   cfg.SuppressErrorCodes || (cfg.Policy != nil && cfg.Policy.SuppressErrorCodes),
+		}
+		rp, rerr := policy.NewRosterProvider(rc)
+		if rp == nil {
+			releaseLock()
+			return nil, rerr
+		}
+		if rerr != nil {
+			logger.Error("roster policy source unavailable; callers fail closed to level 0 until it is valid", "error", rerr)
+		}
+		provider = rp
+		reloadPolicy = rp.Reload
+	} else if tf := cfg.ResolveTokenFile(); strings.TrimSpace(tf) != "" {
 		p, err := policy.NewStaticTokens(tf, logger)
 		if err != nil {
 			logger.Error("static token source unavailable; callers fail closed to level 0 until it is valid", "error", err)
 		}
 		provider = p
+		reloadPolicy = p.Reload
 	}
 
 	if cfg.Harness != "" {
@@ -197,6 +272,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		done:           make(chan struct{}),
 		now:            time.Now,
 		startedAtFixed: startedAtFixed,
+		reloadPolicy:   reloadPolicy,
 	}
 	e.lastVer = store.Version()
 
@@ -225,8 +301,9 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		e.httpLn = ln
 		e.addr = ln.Addr().String()
 		e.httpServer = &http.Server{
-			Handler:           svc.Handler(),
-			ReadHeaderTimeout: 10 * time.Second,
+			Handler:                      svc.Handler(),
+			ReadHeaderTimeout:            10 * time.Second,
+			DisableGeneralOptionsHandler: cfg.IsRosterBackend(),
 		}
 	}
 
@@ -263,6 +340,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		}()
 	}
 	go e.runLoop()
+	keepMarker = true
 	return e, nil
 }
 
@@ -291,6 +369,15 @@ func (e *Endpoint) Store() *endpoint.Store { return e.store }
 
 // Service returns the MCP service for stdio serving in this process.
 func (e *Endpoint) Service() *mcpserver.Service { return e.svc }
+
+// ReloadPolicy reloads the configured policy source (token or roster file),
+// for example on SIGHUP.
+func (e *Endpoint) ReloadPolicy() error {
+	if e == nil || e.reloadPolicy == nil {
+		return nil
+	}
+	return e.reloadPolicy()
+}
 
 // RetentionExpired reports whether this endpoint exited because the agent-gone
 // retention period elapsed.
@@ -331,7 +418,7 @@ func (e *Endpoint) startSockets() error {
 		}
 	}
 	if e.cfg.StatusSocket != "" {
-		s, err := startStatusServer(e.cfg.StatusSocket, e.store, e.logger)
+		s, err := startStatusServer(e.cfg.StatusSocket, e.store, e.logger, e.cfg.IsRosterBackend())
 		if err != nil {
 			if e.adapterSrv != nil {
 				_ = e.adapterSrv.Close()
@@ -406,6 +493,9 @@ func (e *Endpoint) cleanup() {
 	if e.lockFile != nil {
 		_ = e.lockFile.Close()
 		e.lockFile = nil
+	}
+	if e.cfg.IsRosterBackend() {
+		_ = os.Remove(rosterMarkerPath(e.layout))
 	}
 }
 

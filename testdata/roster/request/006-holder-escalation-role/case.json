@@ -1,0 +1,16 @@
+{
+  "description": "node-b with role operator (baseline 3), no credential, required level 4: insufficient_level, 403.",
+  "now": "2027-01-15T12:00:00Z",
+  "started_at": "2027-01-15T11:00:00Z",
+  "steps": [
+    {
+      "expect": {
+        "error": "insufficient_level",
+        "level": 0,
+        "status": 403
+      },
+      "request": "step-1.http",
+      "required_level": 4
+    }
+  ]
+}

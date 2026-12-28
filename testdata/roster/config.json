@@ -1,0 +1,17 @@
+{
+  "agent_id": "agent-build",
+  "body_limit_bytes": 1048576,
+  "node_id": "node-a",
+  "nonce_capacity": 65536,
+  "nonce_per_node_capacity": 4096,
+  "role_baseline": {
+    "operator": 3
+  },
+  "scope_table": {
+    "hold": 4,
+    "observe": 1,
+    "operate": 3,
+    "read": 2
+  },
+  "skew": 60
+}

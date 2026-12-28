@@ -24,14 +24,15 @@ import (
 // `agentstatus serve --stdio --attach <agent-id>`. It never includes the
 // sensitive block.
 type statusServer struct {
-	path   string
-	ln     *net.UnixListener
-	done   chan struct{}
-	closed sync.Once
-	logger *slog.Logger
+	path          string
+	ln            *net.UnixListener
+	done          chan struct{}
+	closed        sync.Once
+	logger        *slog.Logger
+	rosterBackend bool
 }
 
-func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger) (*statusServer, error) {
+func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger, rosterBackend bool) (*statusServer, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -56,7 +57,7 @@ func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger) 
 		_ = os.Remove(path)
 		return nil, err
 	}
-	s := &statusServer{path: path, ln: ln, done: make(chan struct{}), logger: logger}
+	s := &statusServer{path: path, ln: ln, done: make(chan struct{}), logger: logger, rosterBackend: rosterBackend}
 	go s.acceptLoop(store)
 	return s, nil
 }
@@ -74,6 +75,12 @@ func (s *statusServer) acceptLoop(store *endpoint.Store) {
 
 func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 	defer conn.Close()
+	// Roster-backed endpoints never serve unauthenticated snapshots over the
+	// local status socket. Check on every connection so a restart cannot
+	// expose snapshots to an attachment from a previous static endpoint.
+	if s.rosterBackend {
+		return
+	}
 	peer, err := adapter.PeerCredentials(conn)
 	if err != nil || peer.UID != os.Getuid() {
 		return
@@ -119,12 +126,50 @@ type remoteStore struct {
 	agentID string
 	socket  string
 	timeout time.Duration
+
+	mu    sync.Mutex
+	bound os.FileInfo
+}
+
+func (r *remoteStore) unknownSnapshot() endpoint.Snapshot {
+	return endpoint.Snapshot{
+		Schema:  endpoint.SchemaVersion,
+		AgentID: r.agentID,
+		Level:   "",
+		Availability: endpoint.Availability{
+			Effective: endpoint.StateUnknown,
+			Since:     endpoint.FormatTime(time.Now()),
+			Process:   endpoint.ProcessUnknown,
+		},
+		Withheld: []string{},
+	}
+}
+
+func (r *remoteStore) bindSocket() {
+	info, err := os.Stat(r.socket)
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	if r.bound == nil {
+		r.bound = info
+	}
+	r.mu.Unlock()
 }
 
 func (r *remoteStore) Snapshot() endpoint.Snapshot {
 	timeout := r.timeout
 	if timeout <= 0 {
 		timeout = time.Second
+	}
+	r.mu.Lock()
+	bound := r.bound
+	r.mu.Unlock()
+	if bound != nil {
+		info, err := os.Stat(r.socket)
+		if err != nil || !os.SameFile(bound, info) {
+			return r.unknownSnapshot()
+		}
 	}
 	conn, err := net.DialTimeout("unix", r.socket, timeout)
 	if err == nil {
@@ -142,23 +187,16 @@ func (r *remoteStore) Snapshot() endpoint.Snapshot {
 					if snap.Withheld == nil {
 						snap.Withheld = []string{}
 					}
+					if bound == nil {
+						r.bindSocket()
+					}
 					return snap
 				}
 			}
 		}
 	}
 	// An unreachable endpoint is unknown, never available.
-	return endpoint.Snapshot{
-		Schema:  endpoint.SchemaVersion,
-		AgentID: r.agentID,
-		Level:   "",
-		Availability: endpoint.Availability{
-			Effective: endpoint.StateUnknown,
-			Since:     endpoint.FormatTime(time.Now()),
-			Process:   endpoint.ProcessUnknown,
-		},
-		Withheld: []string{},
-	}
+	return r.unknownSnapshot()
 }
 
 // RunStdioAttach serves MCP over stdio using a running endpoint's local status
@@ -181,12 +219,22 @@ func RunStdioAttach(ctx context.Context, agentID, runtimeDir string, level polic
 		}
 	}
 	layout := LayoutFor(runtimeDir, agentID)
+	if _, err := os.Stat(rosterMarkerPath(layout)); err == nil {
+		return fmt.Errorf("attach %s: roster-backed endpoint requires authenticated access", agentID)
+	}
+	if data, err := os.ReadFile(layout.ConfigFile); err == nil {
+		var cfg Config
+		if json.Unmarshal(data, &cfg) == nil && cfg.IsRosterBackend() {
+			return fmt.Errorf("attach %s: roster-backed endpoint requires authenticated access", agentID)
+		}
+	}
 	conn, err := net.DialTimeout("unix", layout.StatusSocket, time.Second)
 	if err != nil {
 		return fmt.Errorf("attach %s: %w", agentID, err)
 	}
 	_ = conn.Close()
 	store := &remoteStore{agentID: agentID, socket: layout.StatusSocket, timeout: time.Second}
+	store.bindSocket()
 	svc, err := mcpserver.New(mcpserver.Config{
 		AgentID:    agentID,
 		Store:      store,

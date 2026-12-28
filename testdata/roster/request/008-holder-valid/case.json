@@ -1,0 +1,16 @@
+{
+  "description": "node-b, holder, with a hold credential: level 4.",
+  "now": "2027-01-15T12:00:00Z",
+  "started_at": "2027-01-15T11:00:00Z",
+  "steps": [
+    {
+      "expect": {
+        "error": null,
+        "level": 4,
+        "status": 200
+      },
+      "request": "step-1.http",
+      "required_level": 4
+    }
+  ]
+}

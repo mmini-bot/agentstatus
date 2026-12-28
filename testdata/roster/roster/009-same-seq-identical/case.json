@@ -1,0 +1,6 @@
+{
+  "description": "Same seq, identical body: accepted as a no-op.",
+  "now": "2027-01-15T12:00:00Z",
+  "result": "accept",
+  "started_at": "2027-01-15T11:00:00Z"
+}

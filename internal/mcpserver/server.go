@@ -162,6 +162,9 @@ func (s *Service) Handler() http.Handler {
 
 // ServeStdio serves MCP over stdin/stdout with the fixed stdio caller level.
 func (s *Service) ServeStdio(ctx context.Context) error {
+	if policyCapabilities(s.cfg.Policy).Roster {
+		return errors.New("mcpserver: stdio is not available with the roster policy backend; use authenticated HTTP")
+	}
 	level := s.cfg.StdioLevel
 	if !level.Valid() {
 		level = policy.LevelNone
@@ -314,7 +317,9 @@ func (s *Service) handleWhoami(ctx context.Context, req *mcp.CallToolRequest) (*
 }
 
 func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != MCPPath {
+	caps := policyCapabilities(s.cfg.Policy)
+	rosterBackend := caps.Roster
+	if !rosterBackend && r.URL.Path != MCPPath {
 		http.NotFound(w, r)
 		return
 	}
@@ -339,23 +344,32 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			level:     policy.LevelNone,
 		}
 	} else {
-		bodyHash, ok := readAndRestoreBody(w, r)
+		bodyHash, bodySize, ok := s.readAndRestoreBody(w, r, caps)
 		if !ok {
 			return
 		}
+		path, query := rawRequestTargetParts(r)
+		aud := s.cfg.AgentID
+		if ap, ok := s.cfg.Policy.(interface{ ExpectedAudience() string }); ok {
+			if a := ap.ExpectedAudience(); a != "" {
+				aud = a
+			}
+		}
 		req := &policy.Request{
 			Method:   r.Method,
-			Path:     r.URL.Path,
+			Path:     path,
+			Query:    query,
 			Headers:  r.Header.Clone(),
 			BodyHash: bodyHash,
-			// The HTTP listener serves one configured agent, so the token
-			// audience is that agent ID. An M4 roster backend must preserve
-			// this per-agent audience construction and continue to enforce
-			// holder authorization centrally below rather than per handler.
-			Audience: s.cfg.AgentID,
+			BodySize: bodySize,
+			Audience: aud,
 		}
 		p, err := s.cfg.Policy.Authenticate(r.Context(), req)
 		if err != nil {
+			if code, status, retryAfter, ok := policy.AuthErrorInfo(err); ok {
+				writePolicyRefusal(w, code, status, retryAfter)
+				return
+			}
 			if errors.Is(err, policy.ErrUnauthenticated) {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -369,16 +383,24 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			d, aerr := s.cfg.Policy.Authorize(r.Context(), p, s.cfg.AgentID)
 			if aerr != nil {
+				if code, status, retryAfter, ok := policy.AuthErrorInfo(aerr); ok {
+					writePolicyRefusal(w, code, status, retryAfter)
+					return
+				}
 				s.logger.Warn("policy authorization error; failing closed to level 0",
 					"principal", p.ID, "error", aerr)
 				d = policy.Decision{Level: policy.LevelNone, Reason: "authorization error"}
 			}
 			d = policy.EnforceInvariants(p, d, s.logger)
-			if !p.NotAfter.IsZero() && !time.Now().Before(p.NotAfter) {
+			if !caps.AuthoritativeCredentialWindow && !p.NotAfter.IsZero() && !time.Now().Before(p.NotAfter) {
 				d = policy.Decision{Level: policy.LevelNone, Reason: "credential expired"}
 			}
 			if d.Level > s.maxLevel {
 				d.Level = s.maxLevel
+			}
+			if caps.RequireNonZeroLevel && d.Level == policy.LevelNone {
+				writePolicyRefusal(w, "insufficient_level", http.StatusForbidden, 0)
+				return
 			}
 			info = authInfo{
 				principal: p,
@@ -389,28 +411,103 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				"principal", p.ID, "level", d.Level.String(), "reason", d.Reason)
 		}
 	}
+	if r.URL.Path != MCPPath {
+		http.NotFound(w, r)
+		return
+	}
 	r = r.WithContext(withAuthInfo(r.Context(), info))
 	s.http.ServeHTTP(w, r)
 }
 
-func readAndRestoreBody(w http.ResponseWriter, r *http.Request) ([32]byte, bool) {
-	if r.Body == nil {
-		return sha256.Sum256(nil), true
+func policyCapabilities(p policy.PolicyProvider) policy.Capabilities {
+	if p == nil {
+		return policy.Capabilities{}
 	}
-	lr := http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	if cp, ok := p.(policy.CapabilityProvider); ok {
+		return cp.Capabilities()
+	}
+	return policy.Capabilities{}
+}
+
+func writePolicyRefusal(w http.ResponseWriter, code string, status, retryAfter int) {
+	if status == 0 {
+		status = http.StatusUnauthorized
+	}
+	w.Header().Set("AgentStatus-Error", code)
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	}
+	w.WriteHeader(status)
+}
+
+func rawRequestTargetParts(r *http.Request) (string, string) {
+	target := r.RequestURI
+	if target == "" {
+		p := r.URL.EscapedPath()
+		if p == "" {
+			p = "/"
+		}
+		return p, r.URL.RawQuery
+	}
+	if target == "*" {
+		return "*", ""
+	}
+	if strings.HasPrefix(target, "/") {
+		if i := strings.IndexByte(target, '?'); i >= 0 {
+			return target[:i], target[i+1:]
+		}
+		return target, ""
+	}
+	if i := strings.Index(target, "://"); i >= 0 {
+		rest := target[i+3:]
+		if j := strings.IndexAny(rest, "/?"); j >= 0 {
+			if rest[j] == '?' {
+				return "/", rest[j+1:]
+			}
+			sub := rest[j:]
+			if k := strings.IndexByte(sub, '?'); k >= 0 {
+				return sub[:k], sub[k+1:]
+			}
+			return sub, ""
+		}
+		return "/", ""
+	}
+	return target, ""
+}
+
+func (s *Service) readAndRestoreBody(w http.ResponseWriter, r *http.Request, caps policy.Capabilities) ([32]byte, int, bool) {
+	limit := maxRequestBodyBytes
+	rosterBackend := caps.Roster
+	if n := caps.MaxBodyBytes; n > 0 {
+		// Read at least the SDK limit so the policy backend can enforce
+		// its own (possibly smaller) body limit at step 8 of the
+		// verification algorithm, in the specified order. If the policy
+		// limit is larger, honour it up to the configured value.
+		if n > limit {
+			limit = n
+		}
+	}
+	if r.Body == nil {
+		return sha256.Sum256(nil), 0, true
+	}
+	lr := http.MaxBytesReader(w, r.Body, int64(limit))
 	data, err := io.ReadAll(lr)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			if rosterBackend {
+				writePolicyRefusal(w, "body_too_large", http.StatusRequestEntityTooLarge, 0)
+			} else {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			}
 		} else {
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
 		}
-		return [32]byte{}, false
+		return [32]byte{}, 0, false
 	}
 	_ = lr.Close()
 	r.Body = io.NopCloser(bytes.NewReader(data))
-	return sha256.Sum256(data), true
+	return sha256.Sum256(data), len(data), true
 }
 
 func validHostHeader(hostport string) bool {

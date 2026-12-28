@@ -1,0 +1,4 @@
+GET /mcp HTTP/1.1
+Host: node-a.example.net
+AgentStatus-Auth: v=1; node=node-b; aud=agent-build@node-a.example.net; ts=2027-01-15T12:00:00Z; nonce=173bce2df39d9e24589a8b19a6dff762; sig=3a929b744ef26d2301cf5aa7824dd35cf457f38bef58386c32111d9d24735937e239ab3ed40e43112387760ff0342a4c45b86cc891279f066b5a8589c673ef0b
+

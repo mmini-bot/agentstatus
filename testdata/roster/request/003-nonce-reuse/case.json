@@ -1,0 +1,26 @@
+{
+  "description": "Step 1 accepted. Step 2 identical bytes 5 s later: replay, 401.",
+  "now": "2027-01-15T12:00:00Z",
+  "started_at": "2027-01-15T11:00:00Z",
+  "steps": [
+    {
+      "expect": {
+        "error": null,
+        "level": 2,
+        "status": 200
+      },
+      "request": "step-1.http",
+      "required_level": 2
+    },
+    {
+      "expect": {
+        "error": "replay",
+        "level": 0,
+        "status": 401
+      },
+      "now": "2027-01-15T12:00:05Z",
+      "request": "step-2.http",
+      "required_level": 2
+    }
+  ]
+}

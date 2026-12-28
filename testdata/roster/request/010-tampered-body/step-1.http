@@ -1,0 +1,7 @@
+POST /mcp?x=1 HTTP/1.1
+Host: node-a.example.net
+AgentStatus-Auth: v=1; node=node-c; aud=agent-build@node-a.example.net; ts=2027-01-15T12:00:00Z; nonce=c713e3c232b0dc0b024061d15b4a0998; cred=cred-read-1; sig=6f10de8b7b7cc458c28fa99e183628b29ef151cd4f77efe70f7d329bf1e3a62eb1a07b9d602f60642a0f8e1aa5886b4f10b96f8cec70fa2188b6fc96a52a1005
+Content-Type: application/json
+Content-Length: 40
+
+{"jsonrpc":"2.0","id":1,"method":"pong"}
