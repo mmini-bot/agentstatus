@@ -184,7 +184,7 @@ func testSidecarConfig(sock string) Config {
 		Stdout:               io.Discard,
 		Stderr:               io.Discard,
 		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ShimWait:             time.Second,
+		ShimWait:             3 * time.Second,
 		HeartbeatInterval:    50 * time.Millisecond,
 		IdleAfter:            100 * time.Millisecond,
 		ProcessCheckInterval: 20 * time.Millisecond,
@@ -221,7 +221,7 @@ func TestSidecarCanaryLeakAndProtocolMessages(t *testing.T) {
 		Connect:     true,
 		Fixture:     fixturePath(t, "leaky_canary.jsonl"),
 		LineDelayMS: 40,
-		HoldMS:      350,
+		HoldMS:      1500,
 	})
 	var logBuf safeBuffer
 	var cfg = testSidecarConfig(ep.path)

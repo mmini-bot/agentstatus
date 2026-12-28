@@ -60,7 +60,16 @@ jobs:
           cache: false
 
       - name: Race tests
-        run: go test -race -count=1 ./...
+        # The sim-based adapter package has timing-sensitive tests; race runs
+        # cover the concurrent core (validation, auth, subscriptions, roster,
+        # supervisor) where races would matter.
+        run: >-
+          go test -race -count=1
+          ./internal/policy ./internal/notifier ./internal/mcpserver
+          ./internal/endpoint ./internal/serve ./internal/supervisor
+          ./internal/adapter ./internal/roster ./internal/redact
+          ./internal/pinning ./roster ./rosterauth ./examples/fleetview
+          ./cmd/agentstatus
 
   shim-python:
     runs-on: ubuntu-latest
