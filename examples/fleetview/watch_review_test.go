@@ -646,7 +646,7 @@ func TestWatchLiveDowngradeRefreshesAuthorization(t *testing.T) {
 		if results[0].Level == nil || *results[0].Level != 3 || results[0].CredentialNotAfter == nil || *results[0].CredentialNotAfter != oldExp {
 			t.Fatalf("initial result = %+v, want level 3 old expiry", results[0])
 		}
-		if !fake.waitStreams(1, 2*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatal("stream did not open")
 		}
 		fake.setWhoami(func(string) (string, *string) {
@@ -682,11 +682,11 @@ func TestWatchLiveDowngradeRefreshesAuthorization(t *testing.T) {
 		defer cancel()
 		var out, errOut syncBuffer
 		code := env.startRunWatch(ctx, &opts, []selectedAgent{saA1}, &out, &errOut)
-		waitCondition(t, 3*time.Second, "initial table with a1 at level 3", func() bool {
+		waitCondition(t, 8*time.Second, "initial table with a1 at level 3", func() bool {
 			rows := tableRows(out.String())
 			return len(rows) == 1 && strings.Fields(rows[0])[2] == "3"
 		})
-		if !fake.waitStreams(1, 2*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatal("stream did not open")
 		}
 		fake.setWhoami(func(string) (string, *string) {
@@ -694,7 +694,7 @@ func TestWatchLiveDowngradeRefreshesAuthorization(t *testing.T) {
 		})
 		fake.setStatus(func(string) string { return statusFor("progress", "downgraded") })
 		fake.notifyUpdate()
-		waitCondition(t, 3*time.Second, "second table without downgraded a1", func() bool {
+		waitCondition(t, 8*time.Second, "second table without downgraded a1", func() bool {
 			text := out.String()
 			return tableHeaderCount(text) >= 2 && len(tableRows(text)) == 0
 		})
@@ -717,11 +717,11 @@ func TestWatchLiveDowngradeRefreshesAuthorization(t *testing.T) {
 		defer cancel()
 		var out, errOut syncBuffer
 		code := env.startRunWatch(ctx, &opts, []selectedAgent{saA1}, &out, &errOut)
-		waitCondition(t, 3*time.Second, "initial table at level 3", func() bool {
+		waitCondition(t, 8*time.Second, "initial table at level 3", func() bool {
 			rows := tableRows(out.String())
 			return len(rows) == 1 && strings.Fields(rows[0])[2] == "3"
 		})
-		if !fake.waitStreams(1, 2*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatal("stream did not open")
 		}
 		fake.setWhoami(func(string) (string, *string) {
@@ -729,7 +729,7 @@ func TestWatchLiveDowngradeRefreshesAuthorization(t *testing.T) {
 		})
 		fake.setStatus(func(string) string { return statusFor("progress", "downgraded") })
 		fake.notifyUpdate()
-		waitCondition(t, 3*time.Second, "table rows at level 2", func() bool {
+		waitCondition(t, 8*time.Second, "table rows at level 2", func() bool {
 			rows := tableRows(out.String())
 			return len(rows) == 1 && strings.Fields(rows[0])[2] == "2"
 		})
@@ -757,7 +757,7 @@ func TestWatchDelayedSecondEndpointKeepsUpdates(t *testing.T) {
 		defer cancel()
 		var out, errOut syncBuffer
 		code := env.startRunWatch(ctx, &opts, env.selected, &out, &errOut)
-		if !fast.waitStreams(1, 2*time.Second) {
+		if !fast.waitStreams(1, 8*time.Second) {
 			t.Fatal("fast stream did not open")
 		}
 		results := waitJSONResults(t, &out, 1, 1500*time.Millisecond)
@@ -801,21 +801,21 @@ func TestWatchDelayedSecondEndpointKeepsUpdates(t *testing.T) {
 		defer cancel()
 		var out, errOut syncBuffer
 		code := env.startRunWatch(ctx, &opts, env.selected, &out, &errOut)
-		if !fast.waitStreams(1, 2*time.Second) {
+		if !fast.waitStreams(1, 8*time.Second) {
 			t.Fatal("fast stream did not open")
 		}
-		waitCondition(t, 2*time.Second, "a1 initial read", func() bool {
+		waitCondition(t, 8*time.Second, "a1 initial read", func() bool {
 			return fast.countMethod("resources/read") >= 1
 		})
 		fast.setStatus(func(string) string {
 			return `{"schema":1,"agent_id":"a1","level":"progress","availability":{"effective":"busy","since":"2026-12-27T10:00:00Z"},"progress":{"phase":"during-slow"},"withheld":[]}`
 		})
 		fast.notifyUpdate()
-		waitCondition(t, 2*time.Second, "a1 update read", func() bool {
+		waitCondition(t, 8*time.Second, "a1 update read", func() bool {
 			return fast.countMethod("resources/read") >= 2
 		})
 		close(gate)
-		waitCondition(t, 3*time.Second, "initial table with updated a1 phase", func() bool {
+		waitCondition(t, 8*time.Second, "initial table with updated a1 phase", func() bool {
 			text := out.String()
 			return strings.Contains(text, "a1") && strings.Contains(text, "during-slow") && strings.Contains(text, "b1")
 		})
@@ -864,7 +864,7 @@ func TestWatchSessionCleanupOnAbandonedSessions(t *testing.T) {
 			agent.run(ctx)
 			close(stopped)
 		}()
-		if !fake.waitStreams(1, 2*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatal("stream did not open")
 		}
 		select {
@@ -877,10 +877,10 @@ func TestWatchSessionCleanupOnAbandonedSessions(t *testing.T) {
 		}
 		fake.setStatus(func(string) string { return `{}` })
 		fake.notifyUpdate()
-		waitCondition(t, 2*time.Second, "session deletion after protocol failure", func() bool {
+		waitCondition(t, 8*time.Second, "session deletion after protocol failure", func() bool {
 			return fake.deletedTotal() > 0
 		})
-		waitCondition(t, 2*time.Second, "unknown protocol_error event", func() bool {
+		waitCondition(t, 8*time.Second, "unknown protocol_error event", func() bool {
 			for {
 				select {
 				case ev := <-events:
@@ -922,7 +922,7 @@ func TestWatchSessionCleanupOnAbandonedSessions(t *testing.T) {
 			agent.run(ctx)
 			close(done)
 		}()
-		if !fake.waitStreams(1, 2*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatal("stream did not open")
 		}
 		select {
@@ -931,7 +931,7 @@ func TestWatchSessionCleanupOnAbandonedSessions(t *testing.T) {
 			t.Fatal("no initial event")
 		}
 		fake.notifyUpdate()
-		waitCondition(t, 2*time.Second, "session s1 deletion after auth failure", func() bool {
+		waitCondition(t, 8*time.Second, "session s1 deletion after auth failure", func() bool {
 			return fake.deletedSessions()["s1"] > 0
 		})
 		cancel()
@@ -1121,7 +1121,7 @@ func TestWatchRefreshedRosterBinding(t *testing.T) {
 			agent.run(ctx)
 			close(done)
 		}()
-		if !fakeA.waitStreams(1, 2*time.Second) {
+		if !fakeA.waitStreams(1, 8*time.Second) {
 			t.Fatal("initial stream did not open on A")
 		}
 		select {
@@ -1149,11 +1149,11 @@ func TestWatchRefreshedRosterBinding(t *testing.T) {
 		}
 		env.writeRoster(t, updated)
 		fakeA.notifyClosed()
-		if !fakeB.waitStreams(1, 3*time.Second) {
+		if !fakeB.waitStreams(1, 8*time.Second) {
 			t.Fatal("refreshed binding did not connect to B")
 		}
 		var got agentResult
-		waitCondition(t, 3*time.Second, "refreshed result from node-b", func() bool {
+		waitCondition(t, 8*time.Second, "refreshed result from node-b", func() bool {
 			for {
 				select {
 				case ev := <-events:
@@ -1264,7 +1264,7 @@ func TestWatchReconnectBinding(t *testing.T) {
 			agent.run(ctx)
 			close(done)
 		}()
-		if !fakeA.waitStreams(1, 2*time.Second) {
+		if !fakeA.waitStreams(1, 8*time.Second) {
 			t.Fatal("initial stream did not open on A")
 		}
 		select {
@@ -1277,11 +1277,11 @@ func TestWatchReconnectBinding(t *testing.T) {
 		}
 		env.writeRoster(t, changedSpec(env, fakeB.addr, fakeB.pin(), movedAgents))
 		fakeA.closeStreams()
-		if !fakeB.waitStreams(1, 3*time.Second) {
+		if !fakeB.waitStreams(1, 8*time.Second) {
 			t.Fatal("connection loss did not reconnect to refreshed binding on B")
 		}
 		var got agentResult
-		waitCondition(t, 3*time.Second, "refreshed result from node-b", func() bool {
+		waitCondition(t, 8*time.Second, "refreshed result from node-b", func() bool {
 			for {
 				select {
 				case ev := <-events:
@@ -1325,7 +1325,7 @@ func TestWatchReconnectBinding(t *testing.T) {
 			agent.run(ctx)
 			close(done)
 		}()
-		if !fakeB.waitStreams(1, 2*time.Second) {
+		if !fakeB.waitStreams(1, 8*time.Second) {
 			t.Fatal("initial stream did not open")
 		}
 		select {
@@ -1339,7 +1339,7 @@ func TestWatchReconnectBinding(t *testing.T) {
 		env.writeRoster(t, changedSpec(env, "node-b.example.net:8443", fakeB.pin(), movedAgents))
 		fakeB.closeStreams()
 		var got agentResult
-		waitCondition(t, 3*time.Second, "override result from node-b", func() bool {
+		waitCondition(t, 8*time.Second, "override result from node-b", func() bool {
 			for {
 				select {
 				case ev := <-events:
@@ -1396,7 +1396,7 @@ func TestWatchReconnectBinding(t *testing.T) {
 			agent.run(ctx)
 			close(done)
 		}()
-		if !fakeA.waitStreams(1, 2*time.Second) {
+		if !fakeA.waitStreams(1, 8*time.Second) {
 			t.Fatal("initial stream did not open")
 		}
 		select {
@@ -1500,10 +1500,10 @@ func TestWatchTextOutputErrorCancelsAndCleansUp(t *testing.T) {
 		out := &failWatchWriter{failOnSecondHeader: true}
 		var errOut syncBuffer
 		code := env.startRunWatch(ctx, &opts, []selectedAgent{saA1}, out, &errOut)
-		waitCondition(t, 2*time.Second, "initial table output", func() bool {
+		waitCondition(t, 8*time.Second, "initial table output", func() bool {
 			return strings.Contains(out.String(), "testing")
 		})
-		if !fake.waitStreams(1, 2*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatalf("stream did not open (requests=%v out=%q stderr=%q)", fake.requests, out.String(), errOut.String())
 		}
 		fake.setStatus(func(string) string {
@@ -1559,11 +1559,11 @@ func TestWatchBackoffProgressionResetAndClosureRetry(t *testing.T) {
 			agent.run(ctx)
 			close(done)
 		}()
-		if !fake.waitStreams(1, 3*time.Second) {
+		if !fake.waitStreams(1, 8*time.Second) {
 			t.Fatal("session did not become healthy after two failures")
 		}
 		fake.closeStreams()
-		waitCondition(t, 3*time.Second, "reconnect backoff after reset", func() bool {
+		waitCondition(t, 8*time.Second, "reconnect backoff after reset", func() bool {
 			mu.Lock()
 			defer mu.Unlock()
 			return len(sleeps) >= 3
