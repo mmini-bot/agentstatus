@@ -268,7 +268,13 @@ func (r *remoteStore) checkSocket() bool {
 		bound = r.bound
 		r.mu.Unlock()
 	}
-	return os.SameFile(bound, info)
+	// Inode numbers can be recycled quickly on Linux, so the modification time
+	// is part of the identity as well: a replacement endpoint creates a new
+	// socket file even if the filesystem reuses the old inode number.
+	if !os.SameFile(bound, info) {
+		return false
+	}
+	return info.ModTime().Equal(bound.ModTime())
 }
 
 func (r *remoteStore) waitWatchReady(ctx context.Context, timeout time.Duration) error {
