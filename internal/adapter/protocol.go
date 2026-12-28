@@ -38,7 +38,17 @@ const (
 	MaxSignals           = 8
 	MaxDeclaredSignalLen = 32
 	MaxLineBytes         = 64 * 1024
+	MaxStateLength       = 16
+	MaxTimestampLength   = 64
 )
+
+// byteSizeLabel renders a byte count for protocol and documentation messages.
+func byteSizeLabel(n int) string {
+	if n%1024 == 0 {
+		return fmt.Sprintf("%d KiB", n/1024)
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
 
 // Peer identifies the process on the other end of a Unix socket connection,
 // taken from kernel peer credentials.
@@ -290,7 +300,7 @@ func decodeHello(raw map[string]json.RawMessage) (Message, *Reply) {
 	} else {
 		h.AgentStart = v
 	}
-	if v, r := optString(raw, "agent_started_at", 64, "hello.agent_started_at"); r != nil {
+	if v, r := optString(raw, "agent_started_at", MaxTimestampLength, "hello.agent_started_at"); r != nil {
 		return nil, r
 	} else if v != "" {
 		if _, err := time.Parse(time.RFC3339, v); err != nil {
@@ -357,7 +367,7 @@ func decodeHeartbeat(raw map[string]json.RawMessage) (Message, *Reply) {
 	} else {
 		h.Seq = v
 	}
-	state, r := reqString(raw, "state", 16)
+	state, r := reqString(raw, "state", MaxStateLength)
 	if r != nil {
 		return nil, &Reply{Rejected: []string{"state"}, Reason: r.Reason}
 	}
@@ -365,7 +375,7 @@ func decodeHeartbeat(raw map[string]json.RawMessage) (Message, *Reply) {
 		return nil, &Reply{Rejected: []string{"state"}, Reason: "state must be busy or idle"}
 	}
 	h.State = state
-	if v, r := optString(raw, "last_output_at", 64, "heartbeat.last_output_at"); r != nil {
+	if v, r := optString(raw, "last_output_at", MaxTimestampLength, "heartbeat.last_output_at"); r != nil {
 		return nil, r
 	} else if v != "" {
 		if _, err := time.Parse(time.RFC3339, v); err != nil {
@@ -373,7 +383,7 @@ func decodeHeartbeat(raw map[string]json.RawMessage) (Message, *Reply) {
 		}
 		h.LastOutputAt = v
 	}
-	if v, r := optString(raw, "last_cpu_change_at", 64, "heartbeat.last_cpu_change_at"); r != nil {
+	if v, r := optString(raw, "last_cpu_change_at", MaxTimestampLength, "heartbeat.last_cpu_change_at"); r != nil {
 		return nil, r
 	} else if v != "" {
 		if _, err := time.Parse(time.RFC3339, v); err != nil {
@@ -436,7 +446,7 @@ func decodeRuntime(raw map[string]json.RawMessage) (Message, *Reply) {
 	} else {
 		rt.Host = v
 	}
-	if v, r := optString(raw, "started_at", MaxVersionString, "runtime.started_at"); r != nil {
+	if v, r := optString(raw, "started_at", MaxTimestampLength, "runtime.started_at"); r != nil {
 		return nil, r
 	} else if v != "" {
 		if _, err := time.Parse(time.RFC3339, v); err != nil {
@@ -491,7 +501,7 @@ func decodeSummary(raw map[string]json.RawMessage) (Message, *Reply) {
 		return nil, &Reply{Rejected: []string{"sensitive.conversation_summary"}, Reason: "text must be a string"}
 	}
 	if len(text) > MaxSummaryBytes {
-		return nil, &Reply{Rejected: []string{"sensitive.conversation_summary"}, Reason: "exceeds 2 KiB length limit"}
+		return nil, &Reply{Rejected: []string{"sensitive.conversation_summary"}, Reason: fmt.Sprintf("exceeds %s length limit", byteSizeLabel(MaxSummaryBytes))}
 	}
 	return &Summary{Text: text}, nil
 }

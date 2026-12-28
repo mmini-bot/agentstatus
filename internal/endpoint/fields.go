@@ -61,6 +61,44 @@ func FieldLevel(path string) (policy.Level, bool) {
 	return spec.level, ok
 }
 
+// FieldSpec describes one schema field path for documentation generation.
+type FieldSpec struct {
+	Path     string
+	Level    policy.Level
+	Volatile bool
+}
+
+// FieldSpecs returns every schema field path with its minimum permission
+// level and volatility classification. The order is lexicographic so callers
+// can render deterministic documentation.
+func FieldSpecs() []FieldSpec {
+	paths := make([]string, 0, len(fieldLevels))
+	for path := range fieldLevels {
+		paths = append(paths, path)
+	}
+	sortStrings(paths)
+	out := make([]FieldSpec, 0, len(paths))
+	for _, path := range paths {
+		spec := fieldLevels[path]
+		volatile := false
+		if spec.volatile != nil {
+			volatile = *spec.volatile
+		}
+		out = append(out, FieldSpec{Path: path, Level: spec.level, Volatile: volatile})
+	}
+	return out
+}
+
+// sortStrings is a small insertion sort kept local to avoid importing sort
+// into the field table file only for one helper.
+func sortStrings(values []string) {
+	for i := 1; i < len(values); i++ {
+		for j := i; j > 0 && values[j] < values[j-1]; j-- {
+			values[j], values[j-1] = values[j-1], values[j]
+		}
+	}
+}
+
 // FieldVolatility returns the explicit volatility assigned to a dotted schema
 // field path. ok is false for unknown paths.
 func FieldVolatility(path string) (volatile bool, ok bool) {

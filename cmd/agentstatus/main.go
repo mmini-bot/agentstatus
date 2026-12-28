@@ -52,6 +52,8 @@ func realMain(args []string) int {
 		return tokenNewCLI(args[2:])
 	case "roster":
 		return rosterCLI(args[1:])
+	case "adapter-check":
+		return adapterCheckCLI(args[1:])
 	case "help", "-h", "--help":
 		printTopUsage(os.Stdout)
 		return 0
@@ -70,12 +72,15 @@ func printTopUsage(w *os.File) {
   agentstatus register [flags]
   agentstatus token new [flags]
   agentstatus roster <command> [flags]
+  agentstatus adapter-check [flags] -- <adapter command> [args...]
 
 M2 provides the local wrapper, a standalone per-agent endpoint (serve), the
 per-host supervisor (supervise), dynamic registration (register), and the
 adapter socket protocol. M4 adds the roster policy backend and roster helper
 commands (keygen, init, node/agent/holder/cred/key commands, sign, verify,
-list, export-anchor, vectors).
+list, export-anchor, vectors). M5 adds resource subscriptions, the public
+roster/rosterauth packages, fleetview, adapter-check, and the adapter guide
+in docs/adapters.md.
 `)
 }
 
@@ -253,6 +258,11 @@ func parseRunFlagsTo(args []string, stderr io.Writer) (*runOptions, int) {
 			opts.httpExplicit = true
 		}
 	})
+	if opts.adapterSocket == "" && !opts.register {
+		if socket := strings.TrimSpace(os.Getenv(adapter.AdapterSocketEnv)); socket != "" {
+			opts.adapterSocket = socket
+		}
+	}
 	opts.command = fs.Args()
 	if len(opts.command) == 0 || opts.command[0] == "" {
 		fmt.Fprintf(stderr, "agentstatus run: a command is required after --\n\n")

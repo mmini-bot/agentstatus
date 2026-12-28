@@ -57,10 +57,7 @@ type Endpoint struct {
 	persistMu sync.Mutex
 	writeMu   sync.Mutex
 
-	adapterMu      sync.Mutex
-	adapterGen     uint64
-	startedAtFixed bool
-
+	ingest       *adapter.Ingest
 	reloadPolicy func() error
 }
 
@@ -303,19 +300,19 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	}
 	ctx, cancel := context.WithCancel(parent)
 	e := &Endpoint{
-		cfg:            cfg,
-		layout:         layout,
-		logger:         logger,
-		store:          store,
-		svc:            svc,
-		lockFile:       lockFile,
-		ctx:            ctx,
-		cancel:         cancel,
-		done:           make(chan struct{}),
-		now:            time.Now,
-		startedAtFixed: startedAtFixed,
-		reloadPolicy:   reloadPolicy,
-		tls:            transport.tlsEnabled,
+		cfg:          cfg,
+		layout:       layout,
+		logger:       logger,
+		store:        store,
+		svc:          svc,
+		lockFile:     lockFile,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		now:          time.Now,
+		ingest:       adapter.NewIngest(adapter.IngestConfig{Store: store, AgentPID: cfg.AgentPID, AgentStart: cfg.AgentStart, StartedAtFixed: startedAtFixed}),
+		reloadPolicy: reloadPolicy,
+		tls:          transport.tlsEnabled,
 	}
 	e.lastVer = store.Version()
 
@@ -456,7 +453,7 @@ func (e *Endpoint) setErr(err error) {
 
 func (e *Endpoint) startSockets() error {
 	if e.cfg.AdapterSocket != "" {
-		e.adapterSrv = adapter.NewServer(e.cfg.AdapterSocket, e, e.logger)
+		e.adapterSrv = adapter.NewServer(e.cfg.AdapterSocket, e.ingest, e.logger)
 		if err := e.adapterSrv.Start(); err != nil {
 			return fmt.Errorf("adapter socket: %w", err)
 		}
@@ -683,322 +680,48 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 // --- adapter.MessageSink implementation ---
-
-func (e *Endpoint) currentAdapter(peer adapter.Peer) bool {
-	if peer.Generation != 0 {
-		return peer.Generation == e.adapterGen
-	}
-	pid := e.store.AdapterPID()
-	return pid == 0 || pid == peer.PID
-}
+//
+// The endpoint delegates adapter ingestion to the shared adapter.Ingest
+// validator so adapter-check produces the same verdict as the real path.
 
 // OnAdapterHello implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterHello(peer adapter.Peer, msg *adapter.Hello, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if msg.AgentStart != "" {
-		if e.store.RedactionReject(msg.AgentStart) {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "redaction"}
-		}
-		if !e.store.ValidStartToken(msg.AgentStart) {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "invalid start token"}
-		}
-	}
-	var helloStarted time.Time
-	if msg.AgentStartedAt != "" {
-		parsed, err := time.Parse(time.RFC3339, msg.AgentStartedAt)
-		if err != nil {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_started_at"}, Reason: "must be an RFC3339 timestamp"}
-		}
-		helloStarted = parsed
-	}
-	curPID, curStart := e.store.ProcessIdentity()
-	cfgPID := e.cfg.AgentPID
-	monitoredPID, monitoredStart := curPID, curStart
-	if monitoredPID == 0 && cfgPID > 0 {
-		monitoredPID = cfgPID
-		if monitoredStart == "" {
-			monitoredStart = e.cfg.AgentStart
-		}
-	}
-	reqPID, reqStart := msg.AgentPID, msg.AgentStart
-	pid, start := monitoredPID, monitoredStart
-	if reqPID > 0 {
-		if cfgPID > 0 && reqPID != cfgPID {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "agent_pid does not match registration"}
-		}
-		if monitoredPID > 0 && reqPID != monitoredPID {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "agent_pid does not match monitored process"}
-		}
-		pid = reqPID
-	} else if reqPID < 0 {
-		return &adapter.RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "must not be negative"}
-	}
-	if gone, _ := e.store.IsGone(); gone {
-		// The endpoint may have observed the agent's death during startup,
-		// before the adapter connected. A terminal hello must present the
-		// monitored identity so an unrelated adapter cannot become current and
-		// inject late runtime metadata.
-		if monitoredPID <= 0 {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "no monitored process identity for terminal hello"}
-		}
-		if reqPID == 0 {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "agent_pid is required after the agent is gone"}
-		}
-		if monitoredStart == "" || reqStart == "" {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start is required after the agent is gone"}
-		}
-		if reqStart != monitoredStart {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match monitored process"}
-		}
-		if !helloStarted.IsZero() && e.startedAtFixed {
-			existing := e.store.ProcessStartedAt()
-			if existing.IsZero() || endpoint.FormatTime(existing) != endpoint.FormatTime(helloStarted) {
-				return &adapter.RejectError{Rejected: []string{"hello.agent_started_at"}, Reason: "agent_started_at does not match monitored process"}
-			}
-		}
-		e.store.SetAdapterHello(peer.PID, msg.Signals, at)
-		e.adapterGen = peer.Generation
-		return nil
-	}
-	if pid > 0 {
-		obs, observed := adapter.CheckProcess(pid, "")
-		if obs == endpoint.ProcessObservationGone {
-			// The adapter declared an agent identity whose process is already
-			// absent (or was observed gone while verifying it). The identity can
-			// never be verified now, but confirmed absence must converge to gone
-			// rather than leaving the endpoint at unknown forever. Record the
-			// declared identity first so late exit metadata can still be matched.
-			if curPID == pid && curStart != "" {
-				if reqStart != "" && reqStart != curStart {
-					return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match monitored process"}
-				}
-			} else {
-				token := reqStart
-				if token == "" {
-					token = observed
-				}
-				if curPID != pid || token != curStart {
-					started := at
-					if !helloStarted.IsZero() {
-						started = helloStarted
-					}
-					e.store.SetProcess(pid, token, started)
-					e.startedAtFixed = !helloStarted.IsZero()
-				}
-			}
-			if !helloStarted.IsZero() {
-				existing := e.store.ProcessStartedAt()
-				if existing.IsZero() || endpoint.FormatTime(existing) != endpoint.FormatTime(helloStarted) {
-					if e.startedAtFixed {
-						return &adapter.RejectError{Rejected: []string{"hello.agent_started_at"}, Reason: "agent_started_at does not match monitored process"}
-					}
-					e.store.SetProcessStartedAt(helloStarted)
-				}
-				e.startedAtFixed = true
-			}
-			e.store.ObserveProcess(endpoint.ProcessObservationGone, observed, at)
-			// Accept the hello so the adapter can deliver the exit metadata it
-			// knows about; the store is already frozen in the gone state.
-			e.store.SetAdapterHello(peer.PID, msg.Signals, at)
-			e.adapterGen = peer.Generation
-			return nil
-		}
-		if obs != endpoint.ProcessObservationAlive || observed == "" {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "cannot verify agent process identity"}
-		}
-		if reqStart != "" && reqStart != observed {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match process"}
-		}
-		if start != "" && start != observed {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match monitored process"}
-		}
-		identityChanged := curPID != pid || curStart != observed
-		if identityChanged {
-			started := at
-			if !helloStarted.IsZero() {
-				started = helloStarted
-			}
-			e.store.SetProcess(pid, observed, started)
-			e.startedAtFixed = !helloStarted.IsZero()
-		} else if !helloStarted.IsZero() {
-			existing := e.store.ProcessStartedAt()
-			if existing.IsZero() || endpoint.FormatTime(existing) != endpoint.FormatTime(helloStarted) {
-				if e.startedAtFixed {
-					return &adapter.RejectError{Rejected: []string{"hello.agent_started_at"}, Reason: "agent_started_at does not match monitored process"}
-				}
-				e.store.SetProcessStartedAt(helloStarted)
-			}
-			e.startedAtFixed = true
-		}
-		e.store.ObserveProcess(endpoint.ProcessObservationAlive, observed, at)
-	} else {
-		// No verified identity yet: a hello may still declare an adapter but
-		// cannot make the agent healthy.
-		if reqStart != "" && start != "" && reqStart != start {
-			return &adapter.RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match monitored process"}
-		}
-	}
-	e.store.SetAdapterHello(peer.PID, msg.Signals, at)
-	e.adapterGen = peer.Generation
-	return nil
+	return e.ingest.OnAdapterHello(peer, msg, at)
 }
 
 // OnAdapterHeartbeat implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterHeartbeat(peer adapter.Peer, msg *adapter.Heartbeat, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if !e.currentAdapter(peer) {
-		return errors.New("stale adapter connection")
-	}
-	var lastOut, lastCPU time.Time
-	if msg.LastOutputAt != "" {
-		if t, err := time.Parse(time.RFC3339, msg.LastOutputAt); err == nil {
-			lastOut = t
-		}
-	}
-	if msg.LastCPUChangeAt != "" {
-		if t, err := time.Parse(time.RFC3339, msg.LastCPUChangeAt); err == nil {
-			lastCPU = t
-		}
-	}
-	e.store.Heartbeat(endpoint.Heartbeat{
-		At:              at,
-		State:           msg.State,
-		LastOutputAt:    lastOut,
-		LastCPUChangeAt: lastCPU,
-	})
-	return nil
+	return e.ingest.OnAdapterHeartbeat(peer, msg, at)
 }
 
 // OnAdapterProgress implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterProgress(peer adapter.Peer, msg *adapter.Progress, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if !e.currentAdapter(peer) {
-		return errors.New("stale adapter connection")
-	}
-	p := endpoint.Progress{Phase: msg.Phase}
-	if msg.Step != nil {
-		v := *msg.Step
-		p.Step = &v
-	}
-	if msg.StepsTotal != nil {
-		v := *msg.StepsTotal
-		p.StepsTotal = &v
-	}
-	if rejected := e.store.SetProgressFromAdapterChecked(p, at); len(rejected) > 0 {
-		return &adapter.RejectError{Rejected: rejected, Reason: "redaction"}
-	}
-	return nil
+	return e.ingest.OnAdapterProgress(peer, msg, at)
 }
 
-// OnAdapterRuntime implements adapter.MessageSink. Runtime identity fields
-// must agree with the verified process identity; they are never allowed to
-// overwrite it.
+// OnAdapterRuntime implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterRuntime(peer adapter.Peer, msg *adapter.Runtime, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if !e.currentAdapter(peer) {
-		return errors.New("stale adapter connection")
-	}
-	pid, _ := e.store.ProcessIdentity()
-	startedAt := e.store.ProcessStartedAt()
-	if msg.PID != 0 {
-		if pid <= 0 || msg.PID != pid {
-			return &adapter.RejectError{Rejected: []string{"runtime.pid"}, Reason: "does not match verified process identity"}
-		}
-	}
-	if msg.StartedAt != "" {
-		if startedAt.IsZero() || msg.StartedAt != endpoint.FormatTime(startedAt) {
-			return &adapter.RejectError{Rejected: []string{"runtime.started_at"}, Reason: "does not match verified process identity"}
-		}
-	}
-	rt, redactionRejected := e.store.RedactRuntimeForIngestion(endpoint.Runtime{
-		Harness:        msg.Harness,
-		HarnessVersion: msg.HarnessVersion,
-		Model:          msg.Model,
-		Host:           msg.Host,
-		PID:            msg.PID,
-		StartedAt:      msg.StartedAt,
-		RSSBytes:       msg.RSSBytes,
-		ExitCode:       msg.ExitCode,
-		Signal:         msg.Signal,
-	})
-	if rejected := e.store.SetRuntimeInfoChecked(rt); rejected != "" {
-		return &adapter.RejectError{Rejected: []string{rejected}, Reason: "does not match recorded exit metadata"}
-	}
-	if len(redactionRejected) > 0 {
-		return &adapter.RejectError{Rejected: redactionRejected, Reason: "redaction"}
-	}
-	return nil
+	return e.ingest.OnAdapterRuntime(peer, msg, at)
 }
 
-// OnAdapterSummary implements adapter.MessageSink. The summary is redacted at
-// ingestion and stored in memory in the sensitive block.
+// OnAdapterSummary implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterSummary(peer adapter.Peer, msg *adapter.Summary, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if !e.currentAdapter(peer) {
-		return errors.New("stale adapter connection")
-	}
-	switch e.store.SetConversationSummary(msg.Text) {
-	case endpoint.IngestRedactionRejected:
-		return &adapter.RejectError{Rejected: []string{"sensitive.conversation_summary"}, Reason: "redaction"}
-	case endpoint.IngestGone:
-		return nil
-	}
-	return nil
+	return e.ingest.OnAdapterSummary(peer, msg, at)
 }
 
-// OnAdapterWorkItems implements adapter.MessageSink. The whole list is
-// rejected if any item matches a detector.
+// OnAdapterWorkItems implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterWorkItems(peer adapter.Peer, msg *adapter.WorkItems, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if !e.currentAdapter(peer) {
-		return errors.New("stale adapter connection")
-	}
-	switch e.store.SetWorkItems(msg.Items) {
-	case endpoint.IngestRedactionRejected:
-		return &adapter.RejectError{Rejected: []string{"sensitive.work_items"}, Reason: "redaction"}
-	case endpoint.IngestGone:
-		return nil
-	}
-	return nil
+	return e.ingest.OnAdapterWorkItems(peer, msg, at)
 }
 
-// OnAdapterOperator implements adapter.MessageSink. The operator field is
-// redacted at ingestion and stored in memory in the sensitive block.
+// OnAdapterOperator implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterOperator(peer adapter.Peer, msg *adapter.Operator, at time.Time) error {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if !e.currentAdapter(peer) {
-		return errors.New("stale adapter connection")
-	}
-	switch e.store.SetOperator(msg.Name) {
-	case endpoint.IngestRedactionRejected:
-		return &adapter.RejectError{Rejected: []string{"sensitive.operator"}, Reason: "redaction"}
-	case endpoint.IngestGone:
-		return nil
-	}
-	return nil
+	return e.ingest.OnAdapterOperator(peer, msg, at)
 }
 
-// OnAdapterDisconnect implements adapter.MessageSink. Connection generation,
-// not PID, identifies which connection disconnected.
+// OnAdapterDisconnect implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterDisconnect(peer adapter.Peer) {
-	e.adapterMu.Lock()
-	defer e.adapterMu.Unlock()
-	if peer.Generation != 0 {
-		if peer.Generation != e.adapterGen {
-			return
-		}
-	} else if e.store.AdapterPID() != peer.PID {
-		return
-	}
-	e.adapterGen = 0
-	e.store.SetAdapterDisconnected(time.Now())
+	e.ingest.OnAdapterDisconnect(peer)
 }
 
 // Run starts an endpoint and blocks until it exits, serving stdio too when the

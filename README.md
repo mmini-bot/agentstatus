@@ -5,7 +5,7 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M4 roster policy backend, helper commands and transport security, M5 S0-S4 resource subscriptions, and M5 S5-S6 public roster packages and fleetview one-shot example implemented.**
+Status: **M4 roster policy backend, helper commands and transport security, M5 S0-S4 resource subscriptions, M5 S5-S6 public roster packages and fleetview, and M5 S7 adapter-check and the adapter guide implemented.**
 The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md), the M5
 design in [`docs/design/M5-design.md`](docs/design/M5-design.md), its SDK
 findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), and
@@ -36,6 +36,7 @@ agentstatus supervise [flags]                    # per-host supervisor
 agentstatus register --agent-id <id> --pid <pid> # dynamic registration client
 agentstatus token new [flags]                    # static token generator
 agentstatus roster <command> [flags]             # roster helper commands
+agentstatus adapter-check [flags] -- <cmd>       # adapter contract checker
 ```
 
 ## Build
@@ -163,7 +164,10 @@ embedding an endpoint:
 
 In both external modes `run` exits with the child's status as soon as the child
 exits; the endpoint owns the gone retention period. Without those flags `run`
-keeps its M1 behaviour and embeds its own endpoint.
+keeps its M1 behaviour and embeds its own endpoint. When `AGENTSTATUS_ADAPTER_SOCKET`
+is set (for example inside `agentstatus adapter-check`) and neither
+`--adapter-socket` nor `--register` is given, `run` uses that socket as its
+adapter socket.
 
 ### `agentstatus serve`
 
@@ -368,6 +372,39 @@ Rules:
   (`unobserved` while the agent lives) and agent death (`gone`) stay distinct.
 - The client library in `internal/adapter` reconnects and sends `hello` again if
   the endpoint restarts.
+
+### Checking an adapter: `agentstatus adapter-check` (M5 S7)
+
+`agentstatus adapter-check` acts as a fake endpoint for any adapter. It creates
+a temporary 0600 Unix socket, passes the path to the adapter command in
+`AGENTSTATUS_ADAPTER_SOCKET`, runs the command for `--duration` (default 30 s),
+and validates its messages with the same ingestion validator the real endpoint
+uses. It prints `PASS`/`FAIL` per check, or a JSON report with `--json`, and
+exits 0 only if every check passes:
+
+```sh
+agentstatus adapter-check [--strict] [--duration 30s] [--reject PATH]... \
+    [--drop-after N] [--json] -- <adapter command> [args...]
+```
+
+Checks cover `hello` first, schema validation, declared signals, the heartbeat
+interval against the default thresholds (at most 5 s), ingestion validation,
+and, with `--strict`, that no field is sent faster than the endpoint's 1 s
+notification coalescing interval. `--reject PATH` answers `ok:false` for a
+path to verify the adapter does not hot-loop on rejection; `--drop-after N`
+closes the socket after N messages to verify reconnect with a fresh `hello`.
+The generic wrapper passes strict mode directly:
+
+```sh
+agentstatus adapter-check --strict --duration 5s -- \
+  agentstatus run --agent-id agent-check -- sleep 30
+```
+
+The full guide, generated message reference tables, rejection rules, privacy
+checklist and testing instructions are in
+[`docs/adapters.md`](docs/adapters.md). The reference tables in that guide are
+generated from the endpoint field definitions and the adapter schema by
+`go generate ./internal/adapter`; a test fails if the committed tables drift.
 
 ### Runtime directory layout
 
