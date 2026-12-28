@@ -5,16 +5,20 @@ over the Model Context Protocol (MCP), so that a trusted peer can answer one
 question quickly: *is this agent alive, working, stuck, or gone, and what is it
 doing?*
 
-Status: **M1 to M5 implemented** (local wrapper; supervisor and adapter
+Status: **M1 to M5 implemented; M6 part 1 schema and adapter protocol freeze**
+(local wrapper; supervisor and adapter
 protocol; redaction and the holder level; roster-backed policy backend and
 transport security; subscriptions; public roster packages; the fleetview
 example; adapter-check and the adapter guide; the Hermes Agent reference
-adapter). The milestones are recorded in [`CHANGELOG.md`](CHANGELOG.md).
+adapter; frozen version-1 schema and adapter protocol; native fuzz targets for
+the parsing and authentication surfaces). The milestones are recorded in
+[`CHANGELOG.md`](CHANGELOG.md).
 The design is in [`docs/design/DESIGN-v2.md`](docs/design/DESIGN-v2.md), the M5
 design in [`docs/design/M5-design.md`](docs/design/M5-design.md), its SDK
 findings in [`docs/design/M5-sdk-notes.md`](docs/design/M5-sdk-notes.md), the
-adapter guide in [`docs/adapters.md`](docs/adapters.md), and the roster wire
-format and request authentication specification in
+adapter guide in [`docs/adapters.md`](docs/adapters.md), the frozen version-1
+schema in [`docs/schema-v1.md`](docs/schema-v1.md), and the roster wire format
+and request authentication specification in
 [`docs/roster-spec.md`](docs/roster-spec.md).
 
 ## Shape of the design
@@ -347,7 +351,9 @@ the defaults match the design (`--restart-base 1s`, `--restart-max 60s`,
 ### Adapter socket protocol
 
 Adapters send one JSON object per line over the endpoint's adapter Unix socket
-(mode 0600, peer user id verified). The first message must be `hello`:
+(mode 0600, peer user id verified). The adapter socket protocol is frozen at
+version 1 (M6 part 1); its messages, reply shapes and rejection reasons are in
+[`docs/schema-v1.md`](docs/schema-v1.md). The first message must be `hello`:
 
 ```json
 {"type":"hello","adapter":"generic-wrapper","version":"0.3.0","signals":["heartbeat","process","runtime"],"agent_pid":41822,"agent_start":"..."}
@@ -363,7 +369,7 @@ Rules:
 
 - `hello` must come first and declares the signals the adapter will send.
   Allowed signals are `heartbeat` (required), `process`, `progress`, `runtime`,
-  `summary`, `work_items`, and `operator`.
+  `summary`, `work_items`, `operator`, and `activity`.
 - Messages for undeclared signals are rejected. Unknown fields and invalid
   types or values are rejected. Every string field has a length limit; the
   summary text is capped at 2 KiB (`2048` bytes).
@@ -534,7 +540,11 @@ fails the test. The corpus contains no real secrets.
 CI (`.github/workflows/ci.yml`) runs on `ubuntu-latest` with Go 1.26.x:
 `gofmt -l .` must be empty, then `go vet ./...`,
 `CGO_ENABLED=0 go build ./...` and `go test ./...` with `-mod=vendor` and the
-offline toolchain/vendor environment.
+offline toolchain/vendor environment. A separate fuzz job runs each native
+fuzz target over its seed corpus only (`go test -run='^Fuzz'` across the five
+packages) so parser and authentication regressions surface without long CI
+time. Active mutation fuzzing is reserved for the separate manual
+`workflow_dispatch` job `fuzz-mutation`.
 
 ## Roster-backed policy backend (M4 part A)
 
@@ -684,7 +694,9 @@ SPKI hash.
 Clients verify rosters and look up nodes, agents, credentials and pins with
 the public `roster` package, and sign requests or build pinned TLS transports
 with the public `rosterauth` package. Both packages import only the Go
-standard library and are unstable until 1.0 (M6). For example:
+standard library and implement the frozen version-1 roster and request
+authentication wire format in [`docs/roster-spec.md`](docs/roster-spec.md).
+For example:
 
 ```go
 target, err := rosterauth.Target{

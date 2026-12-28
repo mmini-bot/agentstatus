@@ -6,6 +6,6 @@
 // TLS certificate pinning or standard validation. The package depends only on
 // the Go standard library.
 //
-// This package is unstable until 1.0 (M6). Its API may change without
-// compatibility guarantees before then.
+// The request authentication wire format is frozen at version 1 (see
+// docs/roster-spec.md and docs/schema-v1.md).
 package rosterauth

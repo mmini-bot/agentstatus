@@ -20,6 +20,8 @@ func TestDecodeEventLineValidation(t *testing.T) {
 		{`{"v":2,"ts":"2026-12-27T09:00:00Z","ev":"session_start","session":"a1b2c3d4e5f60718"}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"bogus"}`, EventUnknown},
 		{`{"v":1,"ts":"2026-12-27T09:00:00+02:00","ev":"session_start","session":"a1b2c3d4e5f60718"}`, EventMalformed},
+		{`{"v":1,"ts":"2026-12-27T09:00:00+00:00","ev":"session_start","session":"a1b2c3d4e5f60718"}`, EventMalformed},
+		{`{"v":1,"ts":"2026-12-27T09:00:00-00:00","ev":"session_start","session":"a1b2c3d4e5f60718"}`, EventMalformed},
 		{`{"v":1,"ev":"session_start","session":"a1b2c3d4e5f60718"}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"session_start"}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"session_start","session":"unhashed-session"}`, EventMalformed},
@@ -33,6 +35,8 @@ func TestDecodeEventLineValidation(t *testing.T) {
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","ok":true}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":true}`, EventOK},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":false,"blocked":true}`, EventOK},
+		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":false,"blocked":false}`, EventOK},
+		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":false,"blocked":null}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":false,"blocked":"yes"}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"llm_start","session":"a1b2c3d4e5f60718","model":"/home/CANARY_PATH"}`, EventMalformed},
 		{`{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"llm_start","session":"a1b2c3d4e5f60718","model":"prompt CANARY_PROMPT"}`, EventMalformed},
@@ -48,6 +52,11 @@ func TestDecodeEventLineValidation(t *testing.T) {
 	ev, res = DecodeEventLine([]byte(blocked))
 	if res != EventOK || !ev.Blocked || ev.OK == nil || *ev.OK {
 		t.Fatalf("blocked tool_end = %+v (%v)", ev, res)
+	}
+	notBlocked := `{"v":1,"ts":"2026-12-27T09:00:00Z","ev":"tool_end","session":"a1b2c3d4e5f60718","tool":"terminal","ok":true,"blocked":false}`
+	ev, res = DecodeEventLine([]byte(notBlocked))
+	if res != EventOK || ev.Blocked || ev.OK == nil || !*ev.OK {
+		t.Fatalf("unblocked tool_end = %+v (%v)", ev, res)
 	}
 }
 

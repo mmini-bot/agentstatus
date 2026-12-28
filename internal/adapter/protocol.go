@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -208,12 +210,9 @@ func DecodeMessage(data []byte, helloDone bool, declared map[string]bool) (Messa
 	if trimmed[0] != '{' {
 		return nil, &Reply{Reason: "message must be a JSON object"}
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &raw); err != nil {
-		return nil, &Reply{Reason: "invalid JSON"}
-	}
-	if raw == nil {
-		return nil, &Reply{Reason: "message must be a JSON object"}
+	raw, reject := decodeMessageObject(trimmed)
+	if reject != nil {
+		return nil, reject
 	}
 	typeRaw, ok := raw["type"]
 	if !ok {
@@ -259,15 +258,78 @@ func DecodeMessage(data []byte, helloDone bool, declared map[string]bool) (Messa
 	return nil, &Reply{Rejected: []string{"type"}, Reason: "unknown message type"}
 }
 
+// decodeMessageObject decodes one top-level JSON object into a raw member map.
+// It rejects duplicate decoded member names, including names written with
+// equivalent JSON string escapes, before building the map or dispatching the
+// message.
+func decodeMessageObject(trimmed []byte) (map[string]json.RawMessage, *Reply) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, &Reply{Reason: "invalid JSON"}
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, &Reply{Reason: "message must be a JSON object"}
+	}
+	type jsonMember struct {
+		name string
+		raw  json.RawMessage
+	}
+	var members []jsonMember
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, &Reply{Reason: "invalid JSON"}
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, &Reply{Reason: "invalid JSON"}
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return nil, &Reply{Rejected: []string{key}, Reason: "duplicate field"}
+		}
+		seen[key] = struct{}{}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, &Reply{Reason: "invalid JSON"}
+		}
+		members = append(members, jsonMember{name: key, raw: value})
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, &Reply{Reason: "invalid JSON"}
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, &Reply{Reason: "invalid JSON"}
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, &Reply{Reason: "invalid JSON"}
+	}
+	raw := make(map[string]json.RawMessage, len(members))
+	for _, member := range members {
+		raw[member.name] = member.raw
+	}
+	return raw, nil
+}
+
 func checkUnknown(raw map[string]json.RawMessage, allowed ...string) *Reply {
 	set := make(map[string]struct{}, len(allowed))
 	for _, a := range allowed {
 		set[a] = struct{}{}
 	}
+	var unknown []string
 	for k := range raw {
 		if _, ok := set[k]; !ok {
-			return &Reply{Rejected: []string{k}, Reason: "unknown field"}
+			unknown = append(unknown, k)
 		}
+	}
+	if len(unknown) > 0 {
+		// Pick a stable member so rejection replies are deterministic.
+		sort.Strings(unknown)
+		return &Reply{Rejected: []string{unknown[0]}, Reason: "unknown field"}
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -56,3 +57,52 @@ jobs:
       - name: Run Hermes shim unit tests
         working-directory: adapters/hermes/shim
         run: python3 -I -m unittest -v
+
+  fuzz:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      GOFLAGS: "-mod=vendor"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Run native fuzz targets on seed corpus
+        run: |
+          set -eu
+          go test -run='^Fuzz' ./internal/adapters/hermes ./internal/adapter ./internal/policy ./rosterauth ./roster
+
+  # Active mutation fuzzing is manual only. Normal push/PR CI runs the seed
+  # corpus through the fuzz targets without mutating inputs.
+  fuzz-mutation:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      GOFLAGS: "-mod=vendor"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Run native fuzz targets briefly
+        run: |
+          set -eu
+          go test -run='^$' -fuzz='^FuzzDecodeEventLine$' -fuzztime=20s ./internal/adapters/hermes
+          go test -run='^$' -fuzz='^FuzzAdapterMessageDecodeAndIngest$' -fuzztime=20s ./internal/adapter
+          go test -run='^$' -fuzz='^FuzzAuthHeaderAndSigningInput$' -fuzztime=20s ./internal/policy
+          go test -run='^$' -fuzz='^FuzzRequestSigningBytes$' -fuzztime=20s ./rosterauth
+          go test -run='^$' -fuzz='^FuzzRosterJSONDecodeAndCanonical$' -fuzztime=20s ./roster

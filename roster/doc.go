@@ -6,6 +6,6 @@
 // lookups for nodes, agents, credentials, revocations and TLS pins. The
 // package depends only on the Go standard library.
 //
-// This package is unstable until 1.0 (M6). Its API may change without
-// compatibility guarantees before then.
+// The roster wire format is frozen at version 1 (see docs/schema-v1.md and
+// docs/roster-spec.md); additive optional members are allowed within version 1.
 package roster

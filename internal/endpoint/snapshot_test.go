@@ -12,7 +12,7 @@ func fullSnapshot() Snapshot {
 	total := int64(20)
 	age := int64(9200)
 	return Snapshot{
-		Schema:  1,
+		Schema:  SchemaVersion,
 		AgentID: "agent-7f3a",
 		Availability: Availability{
 			Effective:      StateBusy,

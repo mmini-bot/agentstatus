@@ -855,6 +855,57 @@ func TestRosterProviderTimestampSkewBoundariesAndOverflow(t *testing.T) {
 	}
 }
 
+func TestRosterProviderConfigurableSkewAndNonceRetention(t *testing.T) {
+	env := newRosterTestEnv(t, nil)
+	env.cfg.Skew = 10 * time.Second
+	p := env.reloadProvider(t)
+	ctx := context.Background()
+	now := rosterTestNow(t)
+
+	stale := makeSignedRequest(t, signedReqOpts{
+		node: "node-c", cred: "cred-read-1", ts: now.Add(-11 * time.Second),
+		nonce: "00000000000000000000000000000080",
+	})
+	_, err := p.Authenticate(ctx, stale)
+	requireAuthCode(t, err, "stale_timestamp", 401)
+
+	boundary := makeSignedRequest(t, signedReqOpts{
+		node: "node-c", cred: "cred-read-1", ts: now.Add(-10 * time.Second),
+		nonce: "00000000000000000000000000000081",
+	})
+	if _, _, err := p.VerifyRequest(ctx, boundary, LevelProgress); err != nil {
+		t.Fatalf("configured skew boundary rejected: %v", err)
+	}
+
+	futureTS := now.Add(10 * time.Second)
+	future := makeSignedRequest(t, signedReqOpts{
+		node: "node-c", cred: "cred-read-1", ts: futureTS,
+		nonce: "00000000000000000000000000000082",
+	})
+	if _, _, err := p.VerifyRequest(ctx, future, LevelProgress); err != nil {
+		t.Fatalf("future edge request rejected: %v", err)
+	}
+
+	// The nonce is retained through ts + skew + 1s (futureTS + 11s), so at
+	// ts + skew the replay is still rejected even though the timestamp itself
+	// remains inside the configured skew window.
+	*env.now = futureTS.Add(10 * time.Second)
+	replay := makeSignedRequest(t, signedReqOpts{
+		node: "node-c", cred: "cred-read-1", ts: futureTS,
+		nonce: "00000000000000000000000000000082",
+	})
+	_, err = p.Authenticate(ctx, replay)
+	requireAuthCode(t, err, "replay", 401)
+
+	*env.now = futureTS.Add(11 * time.Second)
+	afterExpiry := makeSignedRequest(t, signedReqOpts{
+		node: "node-c", cred: "cred-read-1", ts: futureTS,
+		nonce: "00000000000000000000000000000082",
+	})
+	_, err = p.Authenticate(ctx, afterExpiry)
+	requireAuthCode(t, err, "stale_timestamp", 401)
+}
+
 func TestRosterProviderExplicitEmptyOrMalformedCredential(t *testing.T) {
 	env := newRosterTestEnv(t, nil)
 	ctx := context.Background()

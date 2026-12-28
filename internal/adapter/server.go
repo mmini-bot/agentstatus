@@ -40,6 +40,8 @@ type Server struct {
 	sink       MessageSink
 	logger     *slog.Logger
 	now        func() time.Time
+	// peerCredentials is overridable in tests; it defaults to PeerCredentials.
+	peerCredentials func(net.Conn) (Peer, error)
 
 	mu         sync.Mutex
 	ln         *net.UnixListener
@@ -64,11 +66,12 @@ func NewServer(socketPath string, sink MessageSink, logger *slog.Logger) *Server
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Server{
-		socketPath: socketPath,
-		sink:       sink,
-		logger:     logger,
-		now:        time.Now,
-		conns:      make(map[uint64]net.Conn),
+		socketPath:      socketPath,
+		sink:            sink,
+		logger:          logger,
+		now:             time.Now,
+		peerCredentials: PeerCredentials,
+		conns:           make(map[uint64]net.Conn),
 	}
 }
 
@@ -178,7 +181,11 @@ func (s *Server) acceptLoop(ln *net.UnixListener) {
 			s.logger.Warn("adapter socket accept failed", "error", err)
 			continue
 		}
-		peer, err := PeerCredentials(conn)
+		credentials := s.peerCredentials
+		if credentials == nil {
+			credentials = PeerCredentials
+		}
+		peer, err := credentials(conn)
 		if err != nil {
 			s.logger.Warn("adapter peer credentials unavailable; closing connection", "error", err)
 			_ = conn.Close()

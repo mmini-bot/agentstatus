@@ -1,0 +1,31 @@
+{"type":"hello","adapter":"fuzz-seed","version":"1.0.0","signals":["heartbeat","process","progress","runtime","summary","work_items","operator","activity"],"agent_pid":0,"agent_start":"start-token","agent_started_at":"2026-12-27T09:00:00Z"}
+{"type":"hello","adapter":"fuzz-seed","signals":["heartbeat"]}
+{"type":"hello","adapter":"fuzz-seed","signals":["heartbeat","progress","runtime","summary","work_items","operator"],"version":"0.1.0"}
+{"type":"heartbeat","seq":1,"state":"busy"}
+{"type":"heartbeat","seq":2,"state":"idle","last_output_at":"2026-12-27T09:00:00Z","last_cpu_change_at":"2026-12-27T09:00:01Z"}
+{"type":"progress","phase":"testing","step":3,"steps_total":20}
+{"type":"progress","phase":"tool:terminal","step":14,"steps_total":20}
+{"type":"runtime","harness":"generic-wrapper","harness_version":"0.1.0","model":"example-model","host":"build-node-2","pid":41822,"started_at":"2026-12-27T09:00:00Z","rss_bytes":512000000,"exit_code":0,"signal":0}
+{"type":"runtime","harness":"hermes-agent","harness_version":"0.1.0","model":"example-model"}
+{"type":"summary","text":"Refactoring the parser module; tests 14 of 20 pass."}
+{"type":"summary","text":"Context before sk-SYNTHETIC000000000000000000000000 context after"}
+{"type":"work_items","items":["issue#123","docs#45"]}
+{"type":"work_items","items":null}
+{"type":"work_items","work_items":["issue#123"]}
+{"type":"operator","operator":"on-call operator name"}
+{"type":"operator","name":"on-call operator name"}
+{"type":"progress","phase":"deploy with token ghp_example0000000000000000000000000000"}
+{"type":"heartbeat","state":"busy","extra":1}
+{"type":"progress","phase":"testing","step":-1}
+{"type":"runtime","rss_bytes":18446744073709551615}
+{"type":"runtime","rss_bytes":1.5}
+{"type":"summary","text":null}
+{"type":"work_items","items":["ok",null]}
+{"type":"operator","operator":"a","name":"b"}
+{"type":"unknown"}
+{"type":""}
+{"type":1}
+{}
+not json
+[]
+null

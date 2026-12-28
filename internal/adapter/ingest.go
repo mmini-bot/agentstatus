@@ -51,14 +51,78 @@ func (v *Ingest) currentAdapter(peer Peer) bool {
 	return pid == 0 || pid == peer.PID
 }
 
+// redactedField pairs one incoming string field path with its value. The value
+// is checked only for a detector match and is never retained or logged.
+type redactedField struct {
+	path  string
+	value string
+}
+
+// rejectRedacted rejects the message when any incoming string field matches
+// the active detector set. Every matching path is recorded in withheld without
+// retaining the rejected value.
+func (v *Ingest) rejectRedacted(fields []redactedField) error {
+	var paths []string
+	seen := make(map[string]bool)
+	for _, field := range fields {
+		if field.value == "" || seen[field.path] {
+			continue
+		}
+		if v.store.RedactionReject(field.value) {
+			seen[field.path] = true
+			paths = append(paths, field.path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	for _, path := range paths {
+		v.store.RecordWithheld(path)
+	}
+	return &RejectError{Rejected: paths, Reason: "redaction"}
+}
+
+func (v *Ingest) clearHelloWithheld(msg *Hello) {
+	if msg.Adapter != "" {
+		v.store.ClearWithheld("adapter")
+	}
+	if msg.Version != "" {
+		v.store.ClearWithheld("hello.version")
+	}
+	if len(msg.Signals) > 0 {
+		v.store.ClearWithheld("signals")
+	}
+	if msg.AgentStart != "" {
+		v.store.ClearWithheld("hello.agent_start")
+	}
+	if msg.AgentStartedAt != "" {
+		v.store.ClearWithheld("hello.agent_started_at")
+	}
+}
+
+func (v *Ingest) acceptHello(peer Peer, msg *Hello, at time.Time) {
+	v.clearHelloWithheld(msg)
+	v.store.SetAdapterHello(peer.PID, msg.Signals, at)
+	v.adapterGen = peer.Generation
+}
+
 // OnAdapterHello implements MessageSink.
 func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	fields := []redactedField{
+		{path: "adapter", value: msg.Adapter},
+		{path: "hello.version", value: msg.Version},
+		{path: "hello.agent_start", value: msg.AgentStart},
+		{path: "hello.agent_started_at", value: msg.AgentStartedAt},
+	}
+	for _, sig := range msg.Signals {
+		fields = append(fields, redactedField{path: "signals", value: sig})
+	}
+	if err := v.rejectRedacted(fields); err != nil {
+		return err
+	}
 	if msg.AgentStart != "" {
-		if v.store.RedactionReject(msg.AgentStart) {
-			return &RejectError{Rejected: []string{"hello.agent_start"}, Reason: "redaction"}
-		}
 		if !v.store.ValidStartToken(msg.AgentStart) {
 			return &RejectError{Rejected: []string{"hello.agent_start"}, Reason: "invalid start token"}
 		}
@@ -116,8 +180,7 @@ func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 				return &RejectError{Rejected: []string{"hello.agent_started_at"}, Reason: "agent_started_at does not match monitored process"}
 			}
 		}
-		v.store.SetAdapterHello(peer.PID, msg.Signals, at)
-		v.adapterGen = peer.Generation
+		v.acceptHello(peer, msg, at)
 		return nil
 	}
 	if pid > 0 {
@@ -159,8 +222,7 @@ func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 			v.store.ObserveProcess(endpoint.ProcessObservationGone, observed, at)
 			// Accept the hello so the adapter can deliver the exit metadata it
 			// knows about; the store is already frozen in the gone state.
-			v.store.SetAdapterHello(peer.PID, msg.Signals, at)
-			v.adapterGen = peer.Generation
+			v.acceptHello(peer, msg, at)
 			return nil
 		}
 		if obs != endpoint.ProcessObservationAlive || observed == "" {
@@ -198,8 +260,7 @@ func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 			return &RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match monitored process"}
 		}
 	}
-	v.store.SetAdapterHello(peer.PID, msg.Signals, at)
-	v.adapterGen = peer.Generation
+	v.acceptHello(peer, msg, at)
 	return nil
 }
 
@@ -209,6 +270,13 @@ func (v *Ingest) OnAdapterHeartbeat(peer Peer, msg *Heartbeat, at time.Time) err
 	defer v.mu.Unlock()
 	if !v.currentAdapter(peer) {
 		return errors.New("stale adapter connection")
+	}
+	if err := v.rejectRedacted([]redactedField{
+		{path: "state", value: msg.State},
+		{path: "heartbeat.last_output_at", value: msg.LastOutputAt},
+		{path: "heartbeat.last_cpu_change_at", value: msg.LastCPUChangeAt},
+	}); err != nil {
+		return err
 	}
 	var lastOut, lastCPU time.Time
 	if msg.LastOutputAt != "" {
@@ -227,6 +295,13 @@ func (v *Ingest) OnAdapterHeartbeat(peer Peer, msg *Heartbeat, at time.Time) err
 		LastOutputAt:    lastOut,
 		LastCPUChangeAt: lastCPU,
 	})
+	v.store.ClearWithheld("state")
+	if msg.LastOutputAt != "" {
+		v.store.ClearWithheld("heartbeat.last_output_at")
+	}
+	if msg.LastCPUChangeAt != "" {
+		v.store.ClearWithheld("heartbeat.last_cpu_change_at")
+	}
 	return nil
 }
 
@@ -259,6 +334,12 @@ func (v *Ingest) OnAdapterRuntime(peer Peer, msg *Runtime, at time.Time) error {
 	defer v.mu.Unlock()
 	if !v.currentAdapter(peer) {
 		return errors.New("stale adapter connection")
+	}
+	if msg.StartedAt != "" && v.store.RedactionReject(msg.StartedAt) {
+		// Identity fields reject the whole runtime message. Record the path and
+		// clear any previously stored value without retaining the rejected one.
+		_, _ = v.store.RedactRuntimeForIngestion(endpoint.Runtime{StartedAt: msg.StartedAt})
+		return &RejectError{Rejected: []string{"runtime.started_at"}, Reason: "redaction"}
 	}
 	pid, _ := v.store.ProcessIdentity()
 	startedAt := v.store.ProcessStartedAt()

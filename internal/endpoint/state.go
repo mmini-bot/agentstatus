@@ -718,6 +718,33 @@ func (s *Store) RedactionReject(text string) bool {
 	return s.red.Reject(text)
 }
 
+// RecordWithheld records path in the snapshot's withheld list without storing
+// any rejected value. It is used for ingestion rejections of protocol fields
+// that have no dedicated store setter, such as hello identity fields.
+func (s *Store) RecordWithheld(path string) {
+	if path == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.markWithheldLocked(path) {
+		s.bumpVersionLocked()
+	}
+}
+
+// ClearWithheld removes path from the snapshot's withheld list after a later
+// accepted value for the same field.
+func (s *Store) ClearWithheld(path string) {
+	if path == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clearWithheldLocked(path) {
+		s.bumpVersionLocked()
+	}
+}
+
 func (s *Store) validStartToken(token string) bool {
 	if token == "" || len(token) > redactMaxStartToken {
 		return false

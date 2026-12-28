@@ -33,3 +33,31 @@ func TestWorkItemsRejectsNullElementsAndConflictingAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryTextRejectionReasons(t *testing.T) {
+	declared := map[string]bool{SignalSummary: true}
+	cases := []struct {
+		name   string
+		line   string
+		reason string
+	}{
+		{name: "missing", line: `{"type":"summary"}`, reason: "text is required"},
+		{name: "null", line: `{"type":"summary","text":null}`, reason: "text must be a string"},
+		{name: "number", line: `{"type":"summary","text":7}`, reason: "text must be a string"},
+		{name: "boolean", line: `{"type":"summary","text":false}`, reason: "text must be a string"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, rej := DecodeMessage([]byte(tc.line), true, declared)
+			if msg != nil || rej == nil {
+				t.Fatalf("DecodeMessage(%s) = %#v, %#v; want rejection", tc.line, msg, rej)
+			}
+			if rej.Reason != tc.reason {
+				t.Fatalf("reason = %q, want %q", rej.Reason, tc.reason)
+			}
+			if len(rej.Rejected) != 1 || rej.Rejected[0] != "sensitive.conversation_summary" {
+				t.Fatalf("rejected paths = %v, want [sensitive.conversation_summary]", rej.Rejected)
+			}
+		})
+	}
+}

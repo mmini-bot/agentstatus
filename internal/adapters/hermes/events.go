@@ -53,17 +53,17 @@ type Event struct {
 }
 
 type rawEvent struct {
-	V              int    `json:"v"`
-	TS             string `json:"ts"`
-	Ev             string `json:"ev"`
-	Session        string `json:"session"`
-	HarnessVersion string `json:"harness_version"`
-	ShimVersion    string `json:"shim_version"`
-	Mode           string `json:"mode"`
-	Model          string `json:"model"`
-	Tool           string `json:"tool"`
-	OK             *bool  `json:"ok"`
-	Blocked        bool   `json:"blocked"`
+	V              int             `json:"v"`
+	TS             string          `json:"ts"`
+	Ev             string          `json:"ev"`
+	Session        string          `json:"session"`
+	HarnessVersion string          `json:"harness_version"`
+	ShimVersion    string          `json:"shim_version"`
+	Mode           string          `json:"mode"`
+	Model          string          `json:"model"`
+	Tool           string          `json:"tool"`
+	OK             *bool           `json:"ok"`
+	Blocked        json.RawMessage `json:"blocked"`
 }
 
 func knownEvent(ev string) bool {
@@ -168,9 +168,10 @@ func validToolIdentifier(s string) bool {
 
 // DecodeEventLine strictly parses one line of the version-1 shim event schema.
 // Unknown event names return EventUnknown. Invalid lines, unsupported schema
-// versions, non-UTC timestamps, malformed identifiers and events missing
-// required members return EventMalformed. Known strings are capped at
-// MaxStringLength bytes and validated against their permitted formats.
+// versions, timestamps without the literal Z suffix, malformed identifiers and
+// events missing required members return EventMalformed. Known strings are
+// capped at MaxStringLength bytes and validated against their permitted
+// formats. The optional blocked member must be a JSON boolean when present.
 func DecodeEventLine(line []byte) (Event, EventDecodeResult) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -196,8 +197,21 @@ func DecodeEventLine(line []byte) (Event, EventDecodeResult) {
 	if err != nil {
 		return Event{}, EventMalformed
 	}
+	if !strings.HasSuffix(raw.TS, "Z") {
+		return Event{}, EventMalformed
+	}
 	if _, offset := ts.Zone(); offset != 0 {
 		return Event{}, EventMalformed
+	}
+	blocked := false
+	if len(raw.Blocked) > 0 {
+		rawBlocked := bytes.TrimSpace(raw.Blocked)
+		if bytes.Equal(rawBlocked, []byte("null")) {
+			return Event{}, EventMalformed
+		}
+		if err := json.Unmarshal(rawBlocked, &blocked); err != nil {
+			return Event{}, EventMalformed
+		}
 	}
 
 	ev := Event{
@@ -209,7 +223,7 @@ func DecodeEventLine(line []byte) (Event, EventDecodeResult) {
 		ShimVersion:    capString(raw.ShimVersion, MaxStringLength),
 		Mode:           capString(raw.Mode, MaxStringLength),
 		OK:             raw.OK,
-		Blocked:        raw.Blocked,
+		Blocked:        blocked,
 	}
 	if ev.Session != "" && !validSessionID(ev.Session) {
 		return Event{}, EventMalformed

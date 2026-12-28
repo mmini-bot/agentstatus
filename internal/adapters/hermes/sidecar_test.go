@@ -184,7 +184,7 @@ func testSidecarConfig(sock string) Config {
 		Stdout:               io.Discard,
 		Stderr:               io.Discard,
 		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ShimWait:             120 * time.Millisecond,
+		ShimWait:             time.Second,
 		HeartbeatInterval:    50 * time.Millisecond,
 		IdleAfter:            100 * time.Millisecond,
 		ProcessCheckInterval: 20 * time.Millisecond,

@@ -308,6 +308,8 @@ is dropped from memory and holders see `"withheld":["sensitive"]` with
 `"withheld_reason":"agent_gone"`. `withheld` entries name fields only and never
 contain content.
 
+Identity fields are an exception to the field-level rule: a detector match in a `hello` identity field (`adapter`, `hello.version`, `hello.agent_start`, `hello.agent_started_at`, `signals`), a `heartbeat` identity field (`state`, `heartbeat.last_output_at`, `heartbeat.last_cpu_change_at`), or `runtime.started_at` rejects the whole message, records the rejected path(s) in `withheld`, and keeps no rejected value.
+
 What a good adapter does on rejection:
 
 - log the field path and reason, never the rejected content;
@@ -529,10 +531,11 @@ The shim uses only the Python standard library and binds only observer hooks:
 
 It never subscribes to the transform hooks (`model.output` /
 `transform_llm_output` or `pre_tool_call` decisions). It hashes session ids
-with SHA-256 to 16 hex characters, forwards only event names, tool names,
-model names, harness/shim versions and hashed session ids, caps strings at 64
-bytes, catches every exception, and sends without blocking (dropping buffered
-bytes when the socket buffer is full). Handlers always return `None`.
+with SHA-256 to 16 hex characters, forwards only the version-1 allowlisted
+members (event name, timestamp, hashed session id, tool name, model name,
+harness/shim versions, mode, and the `ok`/`blocked` booleans), caps strings at
+64 bytes, catches every exception, and sends without blocking (dropping
+buffered bytes when the socket buffer is full). Handlers always return `None`.
 
 The verified plugin layout is a directory containing `plugin.yaml` and the
 Python module `__init__.py`. Install both or print the module source:
@@ -731,13 +734,25 @@ install, configuration and limit summary.
 
 ## 11. Compatibility
 
-The adapter protocol is pre-1.0 until M6 freezes the schema and protocol. No
-wire change is promised to be backward compatible before that freeze. Changes
-will be announced in the release notes and reflected in this guide's generated
-message reference and in `agentstatus adapter-check`; run `adapter-check
---strict` after upgrading the binary or the adapter. The endpoint rejects
-unknown members and unknown or undeclared signals, so an adapter written for
-an older protocol cannot silently send a member that a newer endpoint does not
-recognise. At the M6 freeze this section will state the versioning policy for
-post-1.0 additive and breaking changes. The public Go packages `roster` and
-`rosterauth` are likewise unstable until 1.0 (M6).
+The adapter socket protocol, the version-1 status snapshot schema and the
+version-1 shim event schema are frozen at version 1 (M6 part 1). The frozen
+contract is [`schema-v1.md`](schema-v1.md); this guide's generated part 4
+tables and `agentstatus adapter-check` reflect the same protocol.
+
+Within version 1 the only permitted change is the addition of an optional
+member; removing or renaming a member, changing its type, range, format, level
+or meaning, or adding a required member requires a new schema version. The
+endpoint rejects unknown members and unknown or undeclared signals, so an
+adapter must not send a new optional member until the endpoint version it
+talks to accepts it: upgrade endpoints before adapters. A newer endpoint
+rejects an old adapter only if the adapter sends a member that version 1 does
+not define; removing support for a member requires a new schema version.
+Consumers of the status snapshot must ignore unknown optional members and may
+omit optional members they do not use. Changes are announced in the release
+notes and reflected in this guide, `docs/schema-v1.md` and `agentstatus
+adapter-check`; run `adapter-check --strict` after upgrading the binary or the
+adapter.
+
+The public Go packages `roster` and `rosterauth` implement the frozen version
+1 roster and request authentication wire format in
+[`roster-spec.md`](roster-spec.md) and are part of the version 1 surface.
