@@ -1,9 +1,40 @@
 # Changelog
 
 All notable changes to this project are recorded here. The project follows the
-milestones of the design document; while the version is pre-1.0 the adapter
-protocol and the MCP surface may still change (see "Compatibility" in
-`docs/adapters.md`).
+milestones of the design document. The status snapshot schema, adapter socket
+protocol and shim event schema are frozen at version 1; additive optional
+members are allowed within version 1, while removals, renames or semantic
+changes require a new schema version (see `docs/schema-v1.md` and
+"Compatibility" in `docs/adapters.md`).
+
+## M6 part 1: schema freeze and fuzzing
+
+- Frozen version-1 contract in `docs/schema-v1.md`: status snapshot JSON per
+  permission level (including `withheld` and `withheld_reason`), adapter
+  socket messages and reply shapes with rejection reasons, and shim event
+  schema version 1 including the optional `blocked` member.
+- Golden snapshot JSON fixtures under `testdata/schema-v1/` enforced per level,
+  schema-version constant checks, and a consumer check for schema 1.
+- Native fuzz targets for the shim event line parser, adapter socket message
+  decoder plus shared ingestion validator, request authentication header
+  parser and signing-input builder, and roster JSON decoding and canonical
+  encoding, seeded from the testdata corpus.
+- CI fuzz job running the five native fuzz targets over their seed corpus only
+  (`go test -run='^Fuzz'`); active mutation fuzzing with `-fuzztime` lives in a
+  separate manual `workflow_dispatch` job.
+
+## 1.0 (M6)
+
+- Schema version 1 and the adapter protocol are frozen: docs/schema-v1.md
+  records the snapshot JSON per level, the adapter socket messages and reply
+  shapes with every rejection reason, and the shim event schema v1; additive
+  optional members remain allowed, removals or semantic changes need a new
+  version.
+- Native fuzz targets for the shim event parser, the adapter protocol decoder
+  and shared validator, the request authentication header and signing input, and
+  the roster decoder/canonical encoder; CI runs their seed corpora.
+- Published threat model: docs/threat-model.md.
+- Version string 1.0.0.
 
 ## M5: subscriptions and ecosystem
 
@@ -12,7 +43,7 @@ protocol and the MCP surface may still change (see "Compatibility" in
   stable keys with volatile fields excluded, re-authorization at decision expiry
   and on policy change, level-drop filtering, level-0 closure, session and
   subscription limits, idle timeout, stdio attach baseline checks.
-- `roster` and `rosterauth` public packages (stdlib only, unstable until 1.0):
+- `roster` and `rosterauth` public packages (stdlib only; version 1 wire format):
   roster verification and lookup, request signing and pinned TLS transport.
 - `examples/fleetview`: separate binary that reads a roster, signs every
   request, pins TLS and queries agents over the public MCP interface (one-shot
