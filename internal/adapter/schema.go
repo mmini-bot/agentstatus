@@ -179,6 +179,52 @@ var adapterMessageFieldDocs = []messageFieldDoc{
 		Note: "redacted free text; holder-only"},
 }
 
+// rejectionReasonDoc describes one whole-hello ingestion rejection reason for
+// generated documentation. The wire strings here are the frozen version-1
+// reasons; additive reasons may be appended, never renamed or removed.
+type rejectionReasonDoc struct {
+	Reason  string
+	Path    string
+	Trigger string
+}
+
+var adapterHelloRejectionReasonDocs = []rejectionReasonDoc{
+	{Reason: "redaction", Path: `["adapter","hello.version","hello.agent_start","hello.agent_started_at","signals"]`,
+		Trigger: "A secret detector matched one or more hello identity fields (`adapter`, `hello.version`, `hello.agent_start`, `hello.agent_started_at`, or `signals`); the rejected paths are recorded in `withheld` and the whole message is refused."},
+	{Reason: "invalid start token", Path: `["hello.agent_start"]`,
+		Trigger: "The start token contains forbidden bytes or format."},
+	{Reason: "must be an RFC3339 timestamp", Path: `["hello.agent_started_at"]`,
+		Trigger: "`agent_started_at` did not parse."},
+	{Reason: "agent_pid does not match registration", Path: `["hello.agent_pid"]`,
+		Trigger: "Declared PID differs from the endpoint's configured agent PID."},
+	{Reason: "agent_pid does not match monitored process", Path: `["hello.agent_pid"]`,
+		Trigger: "Declared PID differs from the verified monitored PID while the monitored identity is alive."},
+	{Reason: "must not be negative", Path: `["hello.agent_pid"]`,
+		Trigger: "Negative agent PID."},
+	{Reason: "no monitored process identity for terminal hello", Path: `["hello.agent_pid"]`,
+		Trigger: "Late hello after gone, with no monitored identity."},
+	{Reason: "agent_pid is required after the agent is gone", Path: `["hello.agent_pid"]`,
+		Trigger: "Late hello after gone omits `agent_pid`."},
+	{Reason: "agent_start is required after the agent is gone", Path: `["hello.agent_start"]`,
+		Trigger: "Late hello after gone omits `agent_start`."},
+	{Reason: "agent_start does not match monitored process", Path: `["hello.agent_start"]`,
+		Trigger: "Start token differs from the monitored or verified process token."},
+	{Reason: "agent_start does not match process", Path: `["hello.agent_start"]`,
+		Trigger: "Start token differs from the observed live process token."},
+	{Reason: "agent_started_at does not match monitored process", Path: `["hello.agent_started_at"]`,
+		Trigger: "Start time differs from the persisted verified start time."},
+	{Reason: "cannot verify agent process identity", Path: `["hello.agent_pid"]`,
+		Trigger: "Process identity cannot be verified as alive or gone."},
+	{Reason: "re-attach not allowed for pinned agent identity", Path: `["hello.agent_pid"]`,
+		Trigger: "A new PID or start token arrives after gone on a pinned endpoint."},
+	{Reason: "cannot confirm monitored process is gone for re-attach", Path: `["hello.agent_pid"]`,
+		Trigger: "An elastic re-attach candidate is presented while the old identity observation is unknown or unverifiable."},
+	{Reason: "new agent process is not alive for re-attach", Path: `["hello.agent_pid"]`,
+		Trigger: "Elastic re-attach names a PID or token confirmed gone."},
+	{Reason: "re-attach not allowed after retention expired", Path: `["hello.agent_pid"]`,
+		Trigger: "Hello arrives after the gone retention period elapsed or the endpoint wrote its retention marker."},
+}
+
 func adapterMessageDescription(typ string, limits adapterDocLimits) string {
 	switch typ {
 	case "hello":

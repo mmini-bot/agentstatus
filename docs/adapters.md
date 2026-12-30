@@ -260,6 +260,30 @@ Declared signal: `operator`.
 | Member | Type | Required | Limit | Snapshot field | Level | Notes |
 |---|---|---|---|---|---|---|
 | `operator` | string | yes | 256 bytes | `sensitive.operator` | holder (4) | alias `name`; redacted free text; holder-only |
+
+### Whole-hello ingestion rejection reasons
+
+These ingestion-time reasons reject the whole `hello` message. The wire strings are part of the frozen version-1 contract; additive reasons do not change existing strings.
+
+| Wire `reason` | Rejected path | Trigger |
+|---|---|---|
+| `redaction` | `["adapter","hello.version","hello.agent_start","hello.agent_started_at","signals"]` | A secret detector matched one or more hello identity fields (`adapter`, `hello.version`, `hello.agent_start`, `hello.agent_started_at`, or `signals`); the rejected paths are recorded in `withheld` and the whole message is refused. |
+| `invalid start token` | `["hello.agent_start"]` | The start token contains forbidden bytes or format. |
+| `must be an RFC3339 timestamp` | `["hello.agent_started_at"]` | `agent_started_at` did not parse. |
+| `agent_pid does not match registration` | `["hello.agent_pid"]` | Declared PID differs from the endpoint's configured agent PID. |
+| `agent_pid does not match monitored process` | `["hello.agent_pid"]` | Declared PID differs from the verified monitored PID while the monitored identity is alive. |
+| `must not be negative` | `["hello.agent_pid"]` | Negative agent PID. |
+| `no monitored process identity for terminal hello` | `["hello.agent_pid"]` | Late hello after gone, with no monitored identity. |
+| `agent_pid is required after the agent is gone` | `["hello.agent_pid"]` | Late hello after gone omits `agent_pid`. |
+| `agent_start is required after the agent is gone` | `["hello.agent_start"]` | Late hello after gone omits `agent_start`. |
+| `agent_start does not match monitored process` | `["hello.agent_start"]` | Start token differs from the monitored or verified process token. |
+| `agent_start does not match process` | `["hello.agent_start"]` | Start token differs from the observed live process token. |
+| `agent_started_at does not match monitored process` | `["hello.agent_started_at"]` | Start time differs from the persisted verified start time. |
+| `cannot verify agent process identity` | `["hello.agent_pid"]` | Process identity cannot be verified as alive or gone. |
+| `re-attach not allowed for pinned agent identity` | `["hello.agent_pid"]` | A new PID or start token arrives after gone on a pinned endpoint. |
+| `cannot confirm monitored process is gone for re-attach` | `["hello.agent_pid"]` | An elastic re-attach candidate is presented while the old identity observation is unknown or unverifiable. |
+| `new agent process is not alive for re-attach` | `["hello.agent_pid"]` | Elastic re-attach names a PID or token confirmed gone. |
+| `re-attach not allowed after retention expired` | `["hello.agent_pid"]` | Hello arrives after the gone retention period elapsed or the endpoint wrote its retention marker. |
 <!-- END GENERATED ADAPTER TABLES -->
 
 The table also records the two accepted aliases from the M3 schema:

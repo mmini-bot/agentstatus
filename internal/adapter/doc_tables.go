@@ -197,6 +197,16 @@ func renderAdapterTables(limits adapterDocLimits) (string, error) {
 			}
 		}
 	}
+
+	if len(adapterHelloRejectionReasonDocs) > 0 {
+		b.WriteString("\n### Whole-hello ingestion rejection reasons\n\n")
+		b.WriteString("These ingestion-time reasons reject the whole `hello` message. The wire strings are part of the frozen version-1 contract; additive reasons do not change existing strings.\n\n")
+		b.WriteString("| Wire `reason` | Rejected path | Trigger |\n")
+		b.WriteString("|---|---|---|\n")
+		for _, doc := range adapterHelloRejectionReasonDocs {
+			fmt.Fprintf(&b, "| `%s` | `%s` | %s |\n", doc.Reason, doc.Path, doc.Trigger)
+		}
+	}
 	return b.String(), nil
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/mmini-bot/agentstatus/internal/adapter"
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
 	"github.com/mmini-bot/agentstatus/internal/mcpserver"
+	"github.com/mmini-bot/agentstatus/internal/policy"
 	"github.com/mmini-bot/agentstatus/internal/serve"
 )
 
@@ -75,10 +76,16 @@ type Supervisor struct {
 // New builds a Supervisor. Run starts it.
 func New(opts Options) (*Supervisor, error) {
 	opts = defaultOptions(opts)
+	if err := validateRosterOptions(opts); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(opts.RuntimeDir, 0o700); err != nil {
 		return nil, err
 	}
 	if err := os.Chmod(opts.RuntimeDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(opts.RuntimeDir, "roster-state"), 0o700); err != nil {
 		return nil, err
 	}
 	if opts.PortMin != 0 || opts.PortMax != 0 {
@@ -147,7 +154,22 @@ func (s *Supervisor) writeIndexLocked() {
 	}
 }
 
-func (s *Supervisor) defaultRegistration(reg *Registration) {
+func (s *Supervisor) defaultRegistration(reg *Registration) error {
+	if err := reg.Policy.Validate(); err != nil {
+		return err
+	}
+	if reg.AgentPID < 0 {
+		return fmt.Errorf("agent_pid must not be negative")
+	}
+	if reg.AgentPID == 0 && strings.TrimSpace(reg.AgentStart) != "" {
+		return fmt.Errorf("agent_start requires a positive agent_pid")
+	}
+	if reg.agentPIDPresent && reg.AgentPID <= 0 {
+		return fmt.Errorf("agent_pid must be positive when present")
+	}
+	if reg.agentStartPresent && strings.TrimSpace(reg.AgentStart) == "" {
+		return fmt.Errorf("agent_start must not be empty when present")
+	}
 	if reg.Harness == "" {
 		reg.Harness = "generic-wrapper"
 	}
@@ -166,7 +188,129 @@ func (s *Supervisor) defaultRegistration(reg *Registration) {
 	if reg.ToolHangAfter <= 0 {
 		reg.ToolHangAfter = s.opts.ToolHangAfter
 	}
-	if reg.TokenFile == "" && reg.Policy == nil && s.opts.TokenFile != "" {
+
+	policyRoster := reg.Policy != nil && reg.Policy.IsRoster()
+	policyToken := reg.Policy != nil && reg.Policy.IsStaticToken()
+	explicitToken := strings.TrimSpace(reg.TokenFile) != "" || policyToken
+	rosterByReg := policyRoster || reg.flatRosterSet()
+	if explicitToken && rosterByReg {
+		return fmt.Errorf("registration selects both roster and static-token policy")
+	}
+	rosterDefaults := rosterOptionsConfigured(s.opts)
+	selectedRoster := rosterByReg || (rosterDefaults && !explicitToken)
+	if selectedRoster {
+		hasPolicyString := func(value string) bool { return strings.TrimSpace(value) != "" }
+		policyRosterFile := ""
+		policyAnchorFile := ""
+		policyNodeID := ""
+		policySkew := serve.Duration(0)
+		var policyScope, policyRole map[string]int
+		policyNonce, policyPerNode, policyBody := 0, 0, 0
+		policySuppress := false
+		if policyRoster {
+			policyRosterFile = reg.Policy.RosterPath()
+			if strings.TrimSpace(reg.Policy.AnchorFile) != "" {
+				policyAnchorFile = reg.Policy.AnchorFile
+			} else {
+				policyAnchorFile = reg.Policy.Anchor
+			}
+			if strings.TrimSpace(reg.Policy.NodeID) != "" {
+				policyNodeID = reg.Policy.NodeID
+			} else {
+				policyNodeID = reg.Policy.Node
+			}
+			policySkew = reg.Policy.Skew
+			policyScope = reg.Policy.ScopeTable
+			policyRole = reg.Policy.RoleBaseline
+			policyNonce = reg.Policy.NonceCapacity
+			policyPerNode = reg.Policy.NoncePerNodeCapacity
+			policyBody = reg.Policy.BodyLimit
+			policySuppress = reg.Policy.SuppressErrorCodes
+		}
+		if !hasPolicyString(reg.RosterFile) && !hasPolicyString(policyRosterFile) &&
+			strings.TrimSpace(s.opts.RosterFile) != "" {
+			reg.RosterFile = s.opts.RosterFile
+		}
+		if !hasPolicyString(reg.AnchorFile) && !hasPolicyString(policyAnchorFile) &&
+			strings.TrimSpace(s.opts.AnchorFile) != "" {
+			reg.AnchorFile = s.opts.AnchorFile
+		}
+		if !hasPolicyString(reg.NodeID) && !hasPolicyString(policyNodeID) &&
+			strings.TrimSpace(s.opts.NodeID) != "" {
+			reg.NodeID = s.opts.NodeID
+		}
+		if reg.ScopeTable == nil && policyScope == nil && s.opts.ScopeTable != nil {
+			reg.ScopeTable = cloneIntMap(s.opts.ScopeTable)
+		}
+		if reg.RoleBaseline == nil && policyRole == nil && s.opts.RoleBaseline != nil {
+			reg.RoleBaseline = cloneIntMap(s.opts.RoleBaseline)
+		}
+		if reg.RosterSkew == 0 && policySkew == 0 {
+			if s.opts.RosterSkew != 0 {
+				reg.RosterSkew = s.opts.RosterSkew
+			} else {
+				reg.RosterSkew = serve.Duration(60 * time.Second)
+			}
+		}
+		if reg.NonceCapacity == 0 && policyNonce == 0 {
+			if s.opts.NonceCapacity != 0 {
+				reg.NonceCapacity = s.opts.NonceCapacity
+			} else {
+				reg.NonceCapacity = 65536
+			}
+		}
+		if reg.NoncePerNodeCapacity == 0 && policyPerNode == 0 {
+			if s.opts.NoncePerNodeCapacity != 0 {
+				reg.NoncePerNodeCapacity = s.opts.NoncePerNodeCapacity
+			} else {
+				reg.NoncePerNodeCapacity = 4096
+			}
+		}
+		if reg.RequestBodyLimit == 0 && policyBody == 0 {
+			if s.opts.RequestBodyLimit != 0 {
+				reg.RequestBodyLimit = s.opts.RequestBodyLimit
+			} else {
+				reg.RequestBodyLimit = 1 << 20
+			}
+		}
+		if !reg.SuppressErrorCodes && !policySuppress && s.opts.SuppressErrorCodes {
+			reg.SuppressErrorCodes = true
+		}
+		// Copy effective Policy fallbacks into the flat fields so generated
+		// config.json and persisted registration.json carry the merged values.
+		if policyRoster {
+			if strings.TrimSpace(reg.RosterFile) == "" {
+				reg.RosterFile = policyRosterFile
+			}
+			if strings.TrimSpace(reg.AnchorFile) == "" {
+				reg.AnchorFile = policyAnchorFile
+			}
+			if strings.TrimSpace(reg.NodeID) == "" {
+				reg.NodeID = policyNodeID
+			}
+			if reg.ScopeTable == nil && policyScope != nil {
+				reg.ScopeTable = cloneIntMap(policyScope)
+			}
+			if reg.RoleBaseline == nil && policyRole != nil {
+				reg.RoleBaseline = cloneIntMap(policyRole)
+			}
+			if reg.RosterSkew == 0 && policySkew != 0 {
+				reg.RosterSkew = policySkew
+			}
+			if reg.NonceCapacity == 0 && policyNonce != 0 {
+				reg.NonceCapacity = policyNonce
+			}
+			if reg.NoncePerNodeCapacity == 0 && policyPerNode != 0 {
+				reg.NoncePerNodeCapacity = policyPerNode
+			}
+			if reg.RequestBodyLimit == 0 && policyBody != 0 {
+				reg.RequestBodyLimit = policyBody
+			}
+			if policySuppress {
+				reg.SuppressErrorCodes = true
+			}
+		}
+	} else if reg.TokenFile == "" && reg.Policy == nil && s.opts.TokenFile != "" {
 		reg.TokenFile = s.opts.TokenFile
 	}
 	if strings.TrimSpace(reg.TLSCertFile) == "" && strings.TrimSpace(s.opts.TLSCertFile) != "" {
@@ -175,35 +319,50 @@ func (s *Supervisor) defaultRegistration(reg *Registration) {
 	if strings.TrimSpace(reg.TLSKeyFile) == "" && strings.TrimSpace(s.opts.TLSKeyFile) != "" {
 		reg.TLSKeyFile = s.opts.TLSKeyFile
 	}
+	if err := validateRosterRegistration(*reg); err != nil {
+		return err
+	}
 	if reg.CreatedAt.IsZero() {
 		reg.CreatedAt = s.now().UTC()
 	}
+	return nil
 }
 
 func (s *Supervisor) buildServeConfig(reg Registration, layout serve.Layout, addr string) serve.Config {
 	return serve.Config{
-		AgentID:        reg.AgentID,
-		Harness:        reg.Harness,
-		Listen:         addr,
-		TLSCertFile:    reg.TLSCertFile,
-		TLSKeyFile:     reg.TLSKeyFile,
-		AllowedHosts:   append([]string(nil), reg.AllowedHosts...),
-		AllowedOrigins: append([]string(nil), reg.AllowedOrigins...),
-		TokenFile:      reg.TokenFile,
-		Policy:         reg.Policy,
-		Retention:      reg.Retention,
-		StaleAfter:     reg.StaleAfter,
-		LostAfter:      reg.LostAfter,
-		HangAfter:      reg.HangAfter,
-		ToolHangAfter:  reg.ToolHangAfter,
-		Subscriptions:  reg.Subscriptions,
-		AdapterSocket:  layout.AdapterSocket,
-		RuntimeDir:     s.opts.RuntimeDir,
-		StateFile:      layout.StateFile,
-		PidFile:        layout.PidFile,
-		StatusSocket:   layout.StatusSocket,
-		AgentPID:       reg.AgentPID,
-		AgentStart:     reg.AgentStart,
+		AgentID:              reg.AgentID,
+		Harness:              reg.Harness,
+		Listen:               addr,
+		TLSCertFile:          reg.TLSCertFile,
+		TLSKeyFile:           reg.TLSKeyFile,
+		AllowedHosts:         append([]string(nil), reg.AllowedHosts...),
+		AllowedOrigins:       append([]string(nil), reg.AllowedOrigins...),
+		TokenFile:            reg.TokenFile,
+		Policy:               reg.Policy,
+		RosterFile:           reg.RosterFile,
+		AnchorFile:           reg.AnchorFile,
+		NodeID:               reg.NodeID,
+		ScopeTable:           cloneIntMap(reg.ScopeTable),
+		RoleBaseline:         cloneIntMap(reg.RoleBaseline),
+		RosterSkew:           reg.RosterSkew,
+		NonceCapacity:        reg.NonceCapacity,
+		NoncePerNodeCapacity: reg.NoncePerNodeCapacity,
+		RequestBodyLimit:     reg.RequestBodyLimit,
+		SuppressErrorCodes:   reg.SuppressErrorCodes,
+		Retention:            reg.Retention,
+		StaleAfter:           reg.StaleAfter,
+		LostAfter:            reg.LostAfter,
+		HangAfter:            reg.HangAfter,
+		ToolHangAfter:        reg.ToolHangAfter,
+		Subscriptions:        reg.Subscriptions,
+		AdapterSocket:        layout.AdapterSocket,
+		RuntimeDir:           s.opts.RuntimeDir,
+		StateFile:            layout.StateFile,
+		PidFile:              layout.PidFile,
+		StatusSocket:         layout.StatusSocket,
+		AgentPID:             reg.AgentPID,
+		AgentStart:           reg.AgentStart,
+		ReattachOnGone:       reg.elasticStaticEligible(),
 	}
 }
 
@@ -332,6 +491,24 @@ func socketPeerPID(path string) (int, bool) {
 	return peer.PID, true
 }
 
+// liveEndpointEligibilityCompatible reports whether a running endpoint's
+// persisted configuration matches the registration's desired elastic
+// eligibility and configured identity. Incompatible endpoints must be restarted
+// with the correct eligibility instead of being adopted live.
+func liveEndpointEligibilityCompatible(layout serve.Layout, reg Registration) bool {
+	cfg, err := serve.LoadConfig(layout.ConfigFile)
+	if err != nil {
+		return false
+	}
+	if cfg.AgentPID != reg.AgentPID || cfg.AgentStart != reg.AgentStart {
+		return false
+	}
+	if cfg.ReattachOnGone && (cfg.AgentPID != 0 || strings.TrimSpace(cfg.AgentStart) != "") {
+		return false
+	}
+	return cfg.ReattachOnGone == reg.elasticStaticEligible()
+}
+
 func endpointReadyIdentity(layout serve.Layout, identity serve.EndpointIdentity, agentID, listen string) bool {
 	if identity.AgentID != agentID || identity.Address != listen || identity.PID <= 0 || identity.Start == "" {
 		return false
@@ -375,7 +552,10 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 			if err := serve.ValidateAgentID(reg.AgentID); err != nil {
 				continue
 			}
-			s.defaultRegistration(&reg)
+			if err := s.defaultRegistration(&reg); err != nil {
+				s.logger.Warn("ignoring invalid persisted registration", "agent_id", reg.AgentID, "error", err)
+				continue
+			}
 			persisted[reg.AgentID] = reg
 			order = append(order, reg.AgentID)
 		}
@@ -387,7 +567,9 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 	staticByID := make(map[string]Registration, len(static))
 	var staticOrder []string
 	for _, reg := range static {
-		s.defaultRegistration(&reg)
+		if err := s.defaultRegistration(&reg); err != nil {
+			return fmt.Errorf("static registration %s: %w", reg.AgentID, err)
+		}
 		staticByID[reg.AgentID] = reg
 		staticOrder = append(staticOrder, reg.AgentID)
 	}
@@ -412,6 +594,7 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 		pidFileAlive := pidf > 0 && startf != "" && adapter.ProcessAlive(pidf, startf)
 
 		if isStatic {
+			reg.staticSource = true
 			if reg.Listen == "" {
 				if identityValid && identity.Address != "" {
 					reg.Listen = identity.Address
@@ -419,39 +602,56 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 					reg.Listen = oldReg.Listen
 				}
 			}
-			if reg.AgentPID == 0 && hasPersisted {
-				reg.AgentPID = oldReg.AgentPID
-				reg.AgentStart = oldReg.AgentStart
+			// Elastic eligibility comes from the static source, never from a
+			// persisted registration.json.
+			if err := s.defaultRegistration(&reg); err != nil {
+				s.logger.Error("registering static agent failed", "agent_id", id, "error", err)
+				return
 			}
-			s.defaultRegistration(&reg)
 			if marker {
 				if identityValid {
 					s.stopVerifiedEndpoint(identity.PID, identity.Start)
 				} else if pidFileAlive {
 					s.stopVerifiedEndpoint(pidf, startf)
 				}
-				cleanupEndpointDirForRestart(layout)
+				cleanupEndpointDirForFreshGeneration(layout)
 			} else if identityValid {
 				oldForCompare := oldReg
 				if oldForCompare.Listen == "" {
 					oldForCompare.Listen = identity.Address
 				}
-				if sameEndpointConfig(oldForCompare, reg) && identity.Address == reg.Listen &&
-					endpointReadyIdentity(layout, identity, id, reg.Listen) && !s.addressReserved(id, reg.Listen) {
+				configMatches := sameEndpointConfig(oldForCompare, reg)
+				identityMatches := identity.Address == reg.Listen &&
+					endpointReadyIdentity(layout, identity, id, reg.Listen) &&
+					!s.addressReserved(id, reg.Listen)
+				if configMatches && identityMatches && liveEndpointEligibilityCompatible(layout, reg) {
 					st := s.adoptState(reg, layout, identity)
 					s.registerAdopted(ctx, st)
 					toLaunch = append(toLaunch, st)
 					return
 				}
 				// Adopted endpoint does not match the current static
-				// configuration or identity/address; stop it and start fresh.
+				// configuration or identity/address, or its live elastic
+				// eligibility differs. Stop it. If only eligibility differs,
+				// restart the same generation with the correct eligibility while
+				// preserving compatible identity and retention state.
 				s.stopVerifiedEndpoint(identity.PID, identity.Start)
-				cleanupEndpointDirForRestart(layout)
+				if configMatches && identityMatches {
+					cleanupEndpointDirForOrdinaryRecovery(layout)
+				} else {
+					cleanupEndpointDirForFreshGeneration(layout)
+				}
 			} else {
 				if pidFileAlive {
 					s.stopVerifiedEndpoint(pidf, startf)
 				}
-				cleanupEndpointDirForRestart(layout)
+				if hasPersisted && sameEndpointConfig(oldReg, reg) {
+					// Ordinary recovery of the same generation: keep
+					// compatible persisted state, including gone metadata.
+					cleanupEndpointDirForOrdinaryRecovery(layout)
+				} else {
+					cleanupEndpointDirForFreshGeneration(layout)
+				}
 			}
 			_ = os.Remove(layout.RetentionMarker)
 			st, err := s.initFreshState(reg, layout)
@@ -474,7 +674,8 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 			return
 		}
 		if identityValid && identity.Address == reg.Listen &&
-			endpointReadyIdentity(layout, identity, id, reg.Listen) && !s.addressReserved(id, reg.Listen) {
+			endpointReadyIdentity(layout, identity, id, reg.Listen) && !s.addressReserved(id, reg.Listen) &&
+			liveEndpointEligibilityCompatible(layout, reg) {
 			st := s.adoptState(reg, layout, identity)
 			s.registerAdopted(ctx, st)
 			toLaunch = append(toLaunch, st)
@@ -485,7 +686,9 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 		} else if pidFileAlive {
 			s.stopVerifiedEndpoint(pidf, startf)
 		}
-		cleanupEndpointDirForRestart(layout)
+		// Ordinary recovery of a persisted registration keeps compatible
+		// persisted endpoint state; only stale runtime files are removed.
+		cleanupEndpointDirForOrdinaryRecovery(layout)
 		_ = os.Remove(layout.RetentionMarker)
 		st, err := s.initFreshState(reg, layout)
 		if err != nil {
@@ -499,7 +702,12 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 		if staticReg, isStatic := staticByID[id]; isStatic {
 			process(id, staticReg, true, true, persisted[id])
 		} else {
-			process(id, persisted[id], false, true, Registration{})
+			// A persisted-only record no longer has static-source membership:
+			// treat it as dynamic/pinned and never elastic.
+			reg := persisted[id]
+			reg.Dynamic = true
+			reg.staticSource = false
+			process(id, reg, false, true, Registration{})
 		}
 	}
 	for _, id := range staticOrder {
@@ -526,6 +734,16 @@ func sameEndpointConfig(a, b Registration) bool {
 		reflect.DeepEqual(a.AllowedOrigins, b.AllowedOrigins) &&
 		a.TokenFile == b.TokenFile &&
 		reflect.DeepEqual(a.Policy, b.Policy) &&
+		a.RosterFile == b.RosterFile &&
+		a.AnchorFile == b.AnchorFile &&
+		a.NodeID == b.NodeID &&
+		reflect.DeepEqual(a.ScopeTable, b.ScopeTable) &&
+		reflect.DeepEqual(a.RoleBaseline, b.RoleBaseline) &&
+		a.RosterSkew == b.RosterSkew &&
+		a.NonceCapacity == b.NonceCapacity &&
+		a.NoncePerNodeCapacity == b.NoncePerNodeCapacity &&
+		a.RequestBodyLimit == b.RequestBodyLimit &&
+		a.SuppressErrorCodes == b.SuppressErrorCodes &&
 		a.Retention == b.Retention &&
 		a.StaleAfter == b.StaleAfter &&
 		a.LostAfter == b.LostAfter &&
@@ -547,12 +765,27 @@ func (s *Supervisor) addressReserved(agentID, addr string) bool {
 	return false
 }
 
-func cleanupEndpointDirForRestart(layout serve.Layout) {
+// cleanupEndpointDirForOrdinaryRecovery removes stale runtime coordination
+// files for a dead endpoint of the same generation while preserving state.json
+// so gone metadata and compatible persisted state survive a supervisor restart.
+func cleanupEndpointDirForOrdinaryRecovery(layout serve.Layout) {
 	removePIDFiles(layout.PidFile, layout.PidStartFile)
 	_ = os.Remove(layout.IdentityFile)
 	_ = os.Remove(layout.AdapterSocket)
 	_ = os.Remove(layout.StatusSocket)
+}
+
+// cleanupEndpointDirForFreshGeneration removes the full disposable endpoint
+// state, including state.json and the retention marker, before a new
+// generation starts.
+func cleanupEndpointDirForFreshGeneration(layout serve.Layout) {
+	cleanupEndpointDirForOrdinaryRecovery(layout)
+	_ = os.Remove(layout.StateFile)
 	_ = os.Remove(layout.RetentionMarker)
+}
+
+func cleanupEndpointDirForRestart(layout serve.Layout) {
+	cleanupEndpointDirForFreshGeneration(layout)
 }
 
 func (s *Supervisor) initFreshState(reg Registration, layout serve.Layout) (*agentState, error) {
@@ -789,26 +1022,53 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 		return RegisterResponse{OK: false, Reason: "agent process is not alive or start time does not match"}
 	}
 	reg := Registration{
-		AgentID:        req.AgentID,
-		Harness:        req.Harness,
-		Listen:         req.Listen,
-		TLSCertFile:    req.TLSCertFile,
-		TLSKeyFile:     req.TLSKeyFile,
-		AllowedHosts:   append([]string(nil), req.AllowedHosts...),
-		AllowedOrigins: append([]string(nil), req.AllowedOrigins...),
-		TokenFile:      req.TokenFile,
-		Policy:         req.Policy,
-		Retention:      req.Retention,
-		StaleAfter:     req.StaleAfter,
-		LostAfter:      req.LostAfter,
-		HangAfter:      req.HangAfter,
-		ToolHangAfter:  req.ToolHangAfter,
-		Subscriptions:  req.Subscriptions,
-		AgentPID:       req.AgentPID,
-		AgentStart:     req.AgentStart,
-		Dynamic:        true,
+		AgentID:              req.AgentID,
+		Harness:              req.Harness,
+		Listen:               req.Listen,
+		TLSCertFile:          req.TLSCertFile,
+		TLSKeyFile:           req.TLSKeyFile,
+		AllowedHosts:         append([]string(nil), req.AllowedHosts...),
+		AllowedOrigins:       append([]string(nil), req.AllowedOrigins...),
+		TokenFile:            req.TokenFile,
+		Policy:               req.Policy,
+		RosterFile:           req.RosterFile,
+		AnchorFile:           req.AnchorFile,
+		NodeID:               req.NodeID,
+		ScopeTable:           cloneIntMap(req.ScopeTable),
+		RoleBaseline:         cloneIntMap(req.RoleBaseline),
+		RosterSkew:           req.RosterSkew,
+		NonceCapacity:        req.NonceCapacity,
+		NoncePerNodeCapacity: req.NoncePerNodeCapacity,
+		RequestBodyLimit:     req.RequestBodyLimit,
+		SuppressErrorCodes:   req.SuppressErrorCodes,
+		Retention:            req.Retention,
+		StaleAfter:           req.StaleAfter,
+		LostAfter:            req.LostAfter,
+		HangAfter:            req.HangAfter,
+		ToolHangAfter:        req.ToolHangAfter,
+		Subscriptions:        req.Subscriptions,
+		AgentPID:             req.AgentPID,
+		AgentStart:           req.AgentStart,
+		Dynamic:              true,
 	}
-	s.defaultRegistration(&reg)
+	if err := s.defaultRegistration(&reg); err != nil {
+		return RegisterResponse{OK: false, Reason: err.Error()}
+	}
+	layout := serve.LayoutFor(s.opts.RuntimeDir, reg.AgentID)
+	rosterSelected := reg.resolvedRoster().Selected
+	var rosterNodeListen string
+	if rosterSelected {
+		rcfg := rosterConfigForRegistration(reg, layout)
+		if err := policy.CheckRosterAgentOwnership(rcfg); err != nil {
+			if errors.Is(err, policy.ErrRosterAgentNotOwned) {
+				return RegisterResponse{OK: false, Reason: "roster_agent_not_owned"}
+			}
+			return RegisterResponse{OK: false, Reason: "roster_unavailable"}
+		}
+		if listen, err := policy.RosterNodeListen(rcfg); err == nil {
+			rosterNodeListen = listen
+		}
+	}
 
 	// If the current registration is failed, stop and wait for its manager
 	// before replacing it. Replacement and cleanup are mutually exclusive with
@@ -853,13 +1113,16 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 		}
 	}
 
-	layout := serve.LayoutFor(s.opts.RuntimeDir, reg.AgentID)
 	_ = os.Remove(layout.RetentionMarker)
 	st, err := s.initFreshState(reg, layout)
 	if err != nil {
 		return RegisterResponse{OK: false, Reason: err.Error()}
 	}
 	addr := st.reg.Listen
+	if rosterSelected && rosterNodeListen != "" && !sameListenAddress(addr, rosterNodeListen) {
+		s.logger.Warn("dynamic endpoint listen differs from the owned node roster listen; roster clients dial the roster address unless proxied",
+			"agent_id", reg.AgentID, "listen", addr, "roster_node_listen", rosterNodeListen)
+	}
 	s.mu.Lock()
 	runCtx := s.ctx
 	s.mu.Unlock()
@@ -915,6 +1178,51 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 	case <-ctx.Done():
 		return RegisterResponse{OK: false, Reason: "supervisor shutting down"}
 	}
+}
+
+func rosterLevelMapInt(in map[string]int) map[string]policy.Level {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]policy.Level, len(in))
+	for k, v := range in {
+		out[k] = policy.Level(v)
+	}
+	return out
+}
+
+func rosterConfigForRegistration(reg Registration, layout serve.Layout) policy.RosterConfig {
+	settings := reg.resolvedRoster()
+	return policy.RosterConfig{
+		Path:                 settings.RosterFile,
+		AnchorPath:           settings.AnchorFile,
+		NodeID:               settings.NodeID,
+		AgentID:              reg.AgentID,
+		Skew:                 settings.RosterSkew.Std(),
+		ScopeTable:           rosterLevelMapInt(settings.ScopeTable),
+		RoleBaseline:         rosterLevelMapInt(settings.RoleBaseline),
+		NonceCapacity:        settings.NonceCapacity,
+		NoncePerNodeCapacity: settings.NoncePerNodeCapacity,
+		BodyLimit:            settings.RequestBodyLimit,
+		ForkStateFile:        serve.RosterStateFile(layout.RuntimeDir, reg.AgentID),
+		SuppressErrorCodes:   settings.SuppressErrorCodes,
+	}
+}
+
+func sameListenAddress(a, b string) bool {
+	ah, ap, errA := net.SplitHostPort(strings.TrimSpace(a))
+	bh, bp, errB := net.SplitHostPort(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+	}
+	normalizeHost := func(h string) string {
+		h = strings.ToLower(strings.TrimSuffix(h, "."))
+		if h == "localhost" {
+			return "127.0.0.1"
+		}
+		return h
+	}
+	return normalizeHost(ah) == normalizeHost(bh) && ap == bp
 }
 
 func (s *Supervisor) abortAgent(st *agentState) {
@@ -1014,7 +1322,10 @@ func (s *Supervisor) manage(ctx context.Context, st *agentState) {
 				return
 			}
 			if exited {
-				s.handleChildExit(ctx, st, exitErr, spawnAt, &backoff)
+				if s.handleChildExit(ctx, st, exitErr, spawnAt, &backoff) {
+					adopted = false
+					continue
+				}
 				if ctx.Err() != nil {
 					return
 				}
@@ -1080,7 +1391,11 @@ func (s *Supervisor) manage(ctx context.Context, st *agentState) {
 			return
 		}
 		if fileExists(st.layout.RetentionMarker) {
-			s.retire(st)
+			if s.retire(st) {
+				backoff = s.opts.BackoffBase
+				adopted = false
+				continue
+			}
 			return
 		}
 		if adopted {
@@ -1104,7 +1419,10 @@ func (s *Supervisor) manage(ctx context.Context, st *agentState) {
 			backoff = nextBackoff(backoff, s.opts.BackoffMax)
 			continue
 		}
-		s.handleChildExit(ctx, st, exitErr, spawnAt, &backoff)
+		if s.handleChildExit(ctx, st, exitErr, spawnAt, &backoff) {
+			adopted = false
+			continue
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -1149,11 +1467,14 @@ func (s *Supervisor) cleanupExitFiles(st *agentState) {
 	_ = os.Remove(st.layout.StatusSocket)
 }
 
-func (s *Supervisor) handleChildExit(ctx context.Context, st *agentState, exitErr error, spawnAt time.Time, backoff *time.Duration) {
+func (s *Supervisor) handleChildExit(ctx context.Context, st *agentState, exitErr error, spawnAt time.Time, backoff *time.Duration) bool {
 	s.cleanupExitFiles(st)
 	if fileExists(st.layout.RetentionMarker) {
-		s.retire(st)
-		return
+		if s.retire(st) {
+			*backoff = s.opts.BackoffBase
+			return true
+		}
+		return false
 	}
 	if s.now().Sub(spawnAt) > s.opts.FailureWindow {
 		s.clearFailures(st)
@@ -1163,12 +1484,13 @@ func (s *Supervisor) handleChildExit(ctx context.Context, st *agentState, exitEr
 	failed, count := s.recordFailure(st, failure)
 	if failed {
 		s.failRegistration(st, failure, count)
-		return
+		return false
 	}
 	s.setStatus(st, StatusStarting, "")
 	if sleepContext(ctx, *backoff) {
 		*backoff = nextBackoff(*backoff, s.opts.BackoffMax)
 	}
+	return false
 }
 
 func (s *Supervisor) spawn(st *agentState) (*exec.Cmd, <-chan error, error) {
@@ -1341,7 +1663,7 @@ func (s *Supervisor) failRegistration(st *agentState, err error, count int) {
 	s.closeReady(st, errors.New(reason))
 }
 
-func (s *Supervisor) retire(st *agentState) {
+func (s *Supervisor) retire(st *agentState) bool {
 	agentID := st.reg.AgentID
 	s.lifecycleMu.Lock()
 	s.mu.Lock()
@@ -1349,7 +1671,35 @@ func (s *Supervisor) retire(st *agentState) {
 		s.mu.Unlock()
 		s.lifecycleMu.Unlock()
 		s.closeReady(st, errors.New("endpoint retired"))
-		return
+		return false
+	}
+	if !st.reg.Dynamic {
+		// A static registration is desired state: stop the retired endpoint,
+		// remove its full runtime state and respawn a fresh generation on the
+		// same effective listen/index entry.
+		pid, start := st.pid, st.start
+		st.status = StatusStarting
+		st.reason = ""
+		st.pid = 0
+		st.start = ""
+		st.cmd = nil
+		st.adopted = false
+		st.failures = nil
+		st.lastSpawn = time.Time{}
+		s.writeIndexLocked()
+		s.mu.Unlock()
+		if pid > 0 && start != "" {
+			s.stopVerifiedEndpoint(pid, start)
+		}
+		if err := os.RemoveAll(st.layout.AgentDir); err != nil {
+			s.logger.Warn("removing static agent runtime state failed", "agent_id", agentID, "error", err)
+		}
+		if err := s.writeAgentFiles(st); err != nil {
+			s.logger.Error("preparing fresh static endpoint failed", "agent_id", agentID, "error", err)
+		}
+		s.lifecycleMu.Unlock()
+		s.logger.Info("resetting static endpoint after retention", "agent_id", agentID)
+		return true
 	}
 	st.status = StatusRetired
 	delete(s.agents, agentID)
@@ -1365,6 +1715,7 @@ func (s *Supervisor) retire(st *agentState) {
 	s.lifecycleMu.Unlock()
 	s.logger.Info("retired endpoint after retention", "agent_id", agentID)
 	s.closeReady(st, errors.New("endpoint retired"))
+	return false
 }
 
 func (s *Supervisor) stopVerifiedEndpoint(pid int, start string) {

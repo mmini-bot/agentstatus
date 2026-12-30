@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -210,6 +211,144 @@ func (h *nonceExpiryHeap) Pop() any {
 	item := old[n-1]
 	*h = old[:n-1]
 	return item
+}
+
+// ErrRosterUnavailable reports that the configured roster could not be loaded
+// or verified for an ownership check.
+var ErrRosterUnavailable = errors.New("roster_unavailable")
+
+// ErrRosterAgentNotOwned reports that the named agent is missing from the
+// verified roster, owned by another node, or not backed by a node with a valid
+// listen address.
+var ErrRosterAgentNotOwned = errors.New("roster_agent_not_owned")
+
+func loadVerifiedRosterForOwnership(cfg RosterConfig) (*roster.Snapshot, error) {
+	unavailable := func(reason string) (*roster.Snapshot, error) {
+		return nil, fmt.Errorf("%w: %s", ErrRosterUnavailable, reason)
+	}
+	if strings.TrimSpace(cfg.Path) == "" {
+		return unavailable("roster path is required")
+	}
+	if strings.TrimSpace(cfg.AnchorPath) == "" {
+		return unavailable("anchor path is required")
+	}
+	if !roster.ValidAgentID(cfg.AgentID) {
+		return unavailable("agent id is missing or invalid")
+	}
+	if !roster.ValidNodeID(cfg.NodeID) {
+		return unavailable("node id is missing or invalid")
+	}
+	skew := cfg.Skew
+	if skew == 0 {
+		skew = 60 * time.Second
+	}
+	if skew < time.Second || skew > 300*time.Second {
+		return unavailable("skew must be between 1s and 300s")
+	}
+	anchorData, err := os.ReadFile(cfg.AnchorPath)
+	if err != nil {
+		return unavailable("anchor file is unreadable")
+	}
+	anchor, err := roster.ParseAnchor(anchorData)
+	if err != nil {
+		return unavailable("anchor file is malformed")
+	}
+	info, err := os.Stat(cfg.Path)
+	if err != nil {
+		return unavailable("roster file is unreadable")
+	}
+	if info.Size() > roster.MaxFileSize {
+		return unavailable("roster file exceeds 8 MiB")
+	}
+	data, err := os.ReadFile(cfg.Path)
+	if err != nil {
+		return unavailable("roster file is unreadable")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	verifier := roster.NewVerifier(anchor, skew, logger)
+	verifier.Now = func() time.Time { return nowFn().UTC() }
+	tmp := &RosterProvider{cfg: cfg, logger: logger, nowFn: cfg.Now}
+	tmp.verifier = verifier
+	if strings.TrimSpace(cfg.ForkStateFile) != "" {
+		tmp.loadStateLocked()
+	}
+	prev := verifier.State()
+	snap, err := verifier.Accept(data)
+	if err != nil {
+		cur := verifier.State()
+		if cur.Forked != prev.Forked || cur.ForkSeq != prev.ForkSeq {
+			if perr := tmp.persistForkLocked(); perr != nil {
+				return unavailable("persisting roster fork state failed")
+			}
+		}
+		return unavailable(err.Error())
+	}
+	if forked, _ := verifier.ForkState(); forked {
+		return unavailable("roster fork state is active")
+	}
+	now := nowFn().UTC()
+	if now.Add(skew).Before(snap.NotBefore()) || snap.IssuedAt().After(now.Add(skew)) {
+		return unavailable("current roster is not yet valid")
+	}
+	if !now.Add(-skew).Before(snap.NotAfter()) {
+		return unavailable("current roster has expired")
+	}
+	if err := tmp.persistAcceptedLocked(); err != nil {
+		return unavailable("persisting roster state failed")
+	}
+	if err := tmp.persistForkLocked(); err != nil {
+		return unavailable("persisting roster fork state failed")
+	}
+	return snap, nil
+}
+
+// CheckRosterAgentOwnership verifies the configured roster and anchor with the
+// same skew, canonical, fork and validity checks as the endpoint roster
+// provider, then requires cfg.AgentID to exist in the verified roster owned by
+// cfg.NodeID with a valid listen address. It returns errors wrapping
+// ErrRosterUnavailable or ErrRosterAgentNotOwned for supervisor control replies.
+func CheckRosterAgentOwnership(cfg RosterConfig) error {
+	_, _, err := ownedRosterAgentNode(cfg)
+	return err
+}
+
+// RosterNodeListen returns the verified owning node's listen address for the
+// configured agent after performing the same ownership checks.
+func RosterNodeListen(cfg RosterConfig) (string, error) {
+	_, node, err := ownedRosterAgentNode(cfg)
+	if err != nil {
+		return "", err
+	}
+	return node.Listen, nil
+}
+
+func ownedRosterAgentNode(cfg RosterConfig) (roster.Agent, roster.Node, error) {
+	snap, err := loadVerifiedRosterForOwnership(cfg)
+	if err != nil {
+		return roster.Agent{}, roster.Node{}, err
+	}
+	notOwned := func(reason string) (roster.Agent, roster.Node, error) {
+		return roster.Agent{}, roster.Node{}, fmt.Errorf("%w: %s", ErrRosterAgentNotOwned, reason)
+	}
+	agent, ok := snap.AgentByID(cfg.AgentID)
+	if !ok {
+		return notOwned("agent is not in the roster")
+	}
+	if agent.Node != cfg.NodeID {
+		return notOwned("agent owner does not match configured node id")
+	}
+	node, ok := snap.NodeByID(agent.Node)
+	if !ok || !node.HasListen || roster.ListenHost(node.Listen) == "" {
+		return notOwned("owned node has no valid listen address")
+	}
+	return agent, node, nil
 }
 
 // NewRosterProvider validates cfg, loads the anchor and makes a first attempt

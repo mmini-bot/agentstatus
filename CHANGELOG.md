@@ -7,6 +7,34 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
+## M7: two-node pilot gaps
+
+- Elastic static re-attach: static registrations omitting both `agent_pid` and
+  `agent_start` derive `reattach_on_gone` (`serve` JSON `reattach_on_gone`,
+  CLI `--reattach-on-gone`); a gone elastic endpoint accepts a verified live
+  new process during retention via `Store.ResetForReattach`, clearing old
+  progress, runtime, sensitive and withheld state while preserving configured
+  harness/host and restarting full retention. Forced state persistence on first
+  bind, re-attach and gone; fresh endpoint generations remove `state.json`;
+  static retention expiry respawns a fresh endpoint on the same listen while
+  dynamic registrations still retire; open subscriptions survive in-place
+  re-attach and close on respawn/retirement. Added the four additive whole-hello
+  rejection reasons (`re-attach not allowed for pinned agent identity`,
+  `cannot confirm monitored process is gone for re-attach`, `new agent process
+  is not alive for re-attach`, `re-attach not allowed after retention
+  expired`) to `docs/schema-v1.md` and the generated adapter tables.
+- Roster-backed dynamic registrations: `supervise` and `register` accept the
+  flat roster/TLS/default flags and per-registration overrides with roster
+  defaults merged into generated `config.json` and persisted dynamic
+  `registration.json` (non-nil maps replace defaults; explicit static-token
+  policy suppresses inherited roster defaults; roster+token conflicts rejected;
+  incomplete defaults fail startup). `register` verifies the agent exists in
+  the verified roster, is owned by the configured `node_id` and has a valid
+  node listen, rejecting with `roster_unavailable` / `roster_agent_not_owned`
+  before spawn; later roster changes make endpoints fail closed with
+  `bad_audience`. Documented the dynamic ownership limitation and roster listen
+  warning in the README.
+
 ## M6 part 1: schema freeze and fuzzing
 
 - Frozen version-1 contract in `docs/schema-v1.md`: status snapshot JSON per

@@ -189,7 +189,8 @@ same flags M1 already has (`--agent-id`, `--token-file`, `--http`,
 `--tls-cert`, `--tls-key`, `--stdio`,
 `--stdio-level`, `--stale-after`, `--lost-after`, `--hang-after`, `--retention`,
 and so on), plus `--runtime-dir`, `--adapter-socket`, `--state-file`,
-`--pid-file`, `--status-socket` and `--attach`. It serves the same snapshot,
+`--pid-file`, `--status-socket`, `--reattach-on-gone` and `--attach` (JSON
+`reattach_on_gone`; standalone `serve` defaults false). It serves the same snapshot,
 field-level filtering, stateful Streamable HTTP sessions on loopback, strict
 RFC 6750 bearer parsing, fail-closed level 0 policy, MCP tools and resource
 subscriptions as M1/M4, now with level 3 runtime visibility and the M2 states:
@@ -226,12 +227,50 @@ version and change-key updates from the endpoint over its private local status
 socket, so notifications are event-driven rather than polled.
 
 The endpoint persists its last non-sensitive snapshot to the runtime directory
-(owner-only, at most every 5 seconds) and reloads it on start, so a restarted
-endpoint does not lose progress or runtime information. Sensitive data is
-kept in memory only and is never written to disk or logged. Once the agent is
-gone and the registration's retention period (default 24 hours) has passed,
-the endpoint exits; while it runs it keeps answering with the frozen `gone`
-snapshot.
+(owner-only, at most every 5 seconds, with forced writes on the first identity
+bind, an elastic re-attach and the gone transition) and reloads it on start, so
+a restarted endpoint does not lose progress or runtime information. Sensitive
+data is kept in memory only and is never written to disk or logged. Once the
+agent is gone and the registration's retention period (default 24 hours) has
+passed, the endpoint exits; while it runs it keeps answering with the frozen
+`gone` snapshot.
+
+### Elastic static re-attach (M7)
+
+A static registration that omits both `agent_pid` and `agent_start` is
+**elastic**: the supervisor derives `reattach_on_gone: true` for its serve
+config (standalone `serve` defaults false and can opt in with
+`--reattach-on-gone`). A pinned static registration (with either identity field)
+and every dynamic registration keep lifetime identity pinning.
+
+For an elastic endpoint, the `(pid, start_token)` identity is pinned while the
+bound process is verified alive. After the process is positively confirmed
+gone, a new adapter `hello` naming a different live PID (or the same PID with a
+new start token) is accepted in place during gone retention: the endpoint
+clears gone state, process/progress/heartbeat evidence, process-derived runtime
+(`pid`, `started_at`, `exit_code`, `signal`, `rss_bytes`, model/version),
+sensitive data and withheld state, keeps the configured `harness`/`host`, sets
+availability `unknown` until a fresh heartbeat, and persists the new identity
+immediately. The retention timer restarts in full for the new incarnation;
+a dead new PID does not extend retention. Open `status://self` subscriptions
+stay connected and receive the new snapshot; old sensitive data is never
+resurrected. A pinned endpoint rejects a new identity after gone with the
+additive reason `re-attach not allowed for pinned agent identity`, and the other
+additive reasons are `cannot confirm monitored process is gone for re-attach`,
+`new agent process is not alive for re-attach` and `re-attach not allowed after
+retention expired` (see [`docs/schema-v1.md`](docs/schema-v1.md) and the
+generated table in [`docs/adapters.md`](docs/adapters.md)).
+
+On retention expiry a dynamic registration retires as before (index entry,
+runtime directory and `registration.json` removed). A still-registered static
+agent is desired state: the supervisor stops the old endpoint, removes its full
+runtime state including `state.json` and the retention marker, keeps the
+effective listen address and index entry, resets `agentState`, clears backoff
+and failures, and spawns a fresh `serve` on the same address (elastic starts
+unbound; pinned starts from its configured identity). A supervisor restart with
+the retention marker takes the same fresh path. A `serve` restart before
+retention restores the gone state and original `gone_at` from `state.json`,
+preserving remaining retention and elastic eligibility.
 
 ### Resource subscriptions (M5 S0-S4)
 
@@ -565,7 +604,8 @@ The same settings can be placed in the `serve` JSON config, either at the top
 level (`roster_file`, `anchor_file`, `node_id`, `tls_cert_file`, `tls_key_file`,
 `scope_table`,
 `role_baseline`, `roster_skew`, `nonce_capacity`, `nonce_per_node_capacity`,
-`request_body_limit`) or in the `policy` object with `"backend": "roster"`.
+`request_body_limit`, `suppress_error_codes`) or in the `policy` object with
+`"backend": "roster"`.
 `scope_table` maps credential scope names to levels 0-4 (the defaults are
 `observe`=1, `read`=2, `operate`=3, `hold`=4); `role_baseline` maps role names
 to levels 0-3 (the default is empty and a mapping to level 4 is refused at
@@ -577,6 +617,48 @@ body digest covers the raw request body.
 The roster backend requires TLS on every listener, including loopback. See
 [Transport security](#transport-security-m4-part-b) for the certificate and
 pin configuration.
+
+### Roster-backed dynamic registrations (M7)
+
+`supervise` accepts roster defaults matching `serve`: `--roster` (alias
+`--roster-file`), `--roster-anchor` (aliases `--anchor-file`, `--anchor`),
+`--node-id`, repeatable `--scope name=level` and `--role-baseline role=level`,
+`--roster-skew`, `--nonce-capacity`, `--nonce-per-node-capacity`,
+`--request-body-limit` and `--suppress-error-codes`. When roster defaults are
+configured they must be complete: a roster file, an anchor file, a valid
+`node_id` and both `--tls-cert` and `--tls-key`; incomplete defaults fail
+`supervise` startup. Unset scalar defaults are 60s skew, 65536 total and 4096
+per-node nonce capacity, and a 1 MiB request body limit, matching
+`policy.NewRosterProvider`. The same fields can be set per static registration
+under the `registration.json`/static-file names (`roster_file`, `anchor_file`,
+`node_id`, `scope_table`, `role_baseline`, `roster_skew`, `nonce_capacity`,
+`nonce_per_node_capacity`, `request_body_limit`, `suppress_error_codes`).
+
+The merge order is supervisor defaults, then non-zero per-registration scalar
+or string values; a non-nil per-registration `scope_table` or `role_baseline`
+map replaces the default map instead of merging. An explicit static-token
+`policy` or `token_file` suppresses inherited roster defaults for that
+registration, while a registration selecting both roster and static-token
+settings is rejected before any endpoint is spawned. Merged values are copied
+into the generated `serve` config (`config.json`) and persisted in a dynamic
+registration's `registration.json`.
+
+`register` accepts the same roster and level-map flags plus its existing
+`--tls-cert`/`--tls-key` overrides. A dynamic `agent_id` is accepted only when
+it already exists in the currently verified roster, its `agent.node` equals the
+configured `node_id`, and that node has a valid `listen`. Add the agent with
+`roster agent add` and sign/distribute the roster before calling `register`;
+online roster auto-provisioning is out of scope. Invalid or unavailable
+rosters are rejected on the control socket with `roster_unavailable`, and
+missing or unowned agents with `roster_agent_not_owned`, before any runtime
+directory or endpoint is created. The dynamic TLS certificate's SPKI pin must
+appear in the owned node's roster entry (the endpoint's transport check is the
+final guard), and dynamic `--listen` must be reachable at the node's roster
+`listen` or through an operator proxy (a mismatch is logged as a warning; roster
+clients dial the node address from the roster). Later roster changes that
+remove or reassign the agent make endpoint requests fail closed with `401
+bad_audience`, and a new `register` for the agent is rejected, until a corrected
+roster is distributed.
 
 Roster helper commands follow section 7.3 of the specification:
 

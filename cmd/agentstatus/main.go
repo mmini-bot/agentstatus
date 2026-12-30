@@ -86,6 +86,7 @@ commands (keygen, init, node/agent/holder/cred/key commands, sign, verify,
 list, export-anchor, vectors). M5 adds resource subscriptions, the public
 roster/rosterauth packages, fleetview, adapter-check, the adapter guide in
 docs/adapters.md, and the Hermes Agent reference adapter sidecar and shim.
+M7 adds elastic static re-attach and roster-backed dynamic registrations.
 `)
 }
 

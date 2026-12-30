@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/redact"
+	"github.com/mmini-bot/agentstatus/roster"
 )
 
 // Duration is a JSON-friendly time.Duration that accepts either a Go duration
@@ -72,8 +73,8 @@ type PolicyRef struct {
 	Node                 string         `json:"node,omitempty"`
 	NodeID               string         `json:"node_id,omitempty"`
 	Skew                 Duration       `json:"skew,omitempty"`
-	ScopeTable           map[string]int `json:"scope_table,omitempty"`
-	RoleBaseline         map[string]int `json:"role_baseline,omitempty"`
+	ScopeTable           map[string]int `json:"scope_table,omitzero"`
+	RoleBaseline         map[string]int `json:"role_baseline,omitzero"`
 	NonceCapacity        int            `json:"nonce_capacity,omitempty"`
 	NoncePerNodeCapacity int            `json:"nonce_per_node_capacity,omitempty"`
 	BodyLimit            int            `json:"body_limit,omitempty"`
@@ -125,6 +126,141 @@ func (p *PolicyRef) IsRoster() bool {
 		return true
 	}
 	return false
+}
+
+// IsStaticToken reports whether the policy reference selects an explicit
+// static-token backend. A bare token path is accepted as the legacy shorthand.
+func (p *PolicyRef) IsStaticToken() bool {
+	if p == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Backend)) {
+	case "static-token", "static_token":
+		return true
+	case "":
+		return strings.TrimSpace(p.TokenFile) != "" || strings.TrimSpace(p.Path) != ""
+	}
+	return false
+}
+
+func (p *PolicyRef) hasRosterOnlyFields() bool {
+	if p == nil {
+		return false
+	}
+	return strings.TrimSpace(p.Roster) != "" ||
+		strings.TrimSpace(p.RosterFile) != "" ||
+		strings.TrimSpace(p.Anchor) != "" ||
+		strings.TrimSpace(p.AnchorFile) != "" ||
+		strings.TrimSpace(p.Node) != "" ||
+		strings.TrimSpace(p.NodeID) != "" ||
+		p.Skew != 0 ||
+		p.ScopeTable != nil ||
+		p.RoleBaseline != nil ||
+		p.NonceCapacity != 0 ||
+		p.NoncePerNodeCapacity != 0 ||
+		p.BodyLimit != 0 ||
+		p.SuppressErrorCodes
+}
+
+// Validate checks the policy backend name, nested fields and mixed settings.
+func (p *PolicyRef) Validate() error {
+	if p == nil {
+		return nil
+	}
+	if p.IsRoster() {
+		if strings.TrimSpace(p.TokenFile) != "" {
+			return errors.New("roster policy must not set token_file")
+		}
+		return validateRosterPolicyFields(p)
+	}
+	if p.IsStaticToken() {
+		if strings.TrimSpace(p.TokenFilePath()) == "" {
+			return errors.New("static-token policy requires a token file path")
+		}
+		if p.hasRosterOnlyFields() {
+			return errors.New("static-token policy must not set roster fields")
+		}
+		return nil
+	}
+	backend := strings.TrimSpace(p.Backend)
+	if backend == "" {
+		return errors.New("policy backend is required")
+	}
+	return fmt.Errorf("unknown policy backend %q", backend)
+}
+
+func validateRosterPolicyFields(p *PolicyRef) error {
+	if p.Skew != 0 && (p.Skew.Std() < time.Second || p.Skew.Std() > 300*time.Second) {
+		return roster.NewError(roster.CodeBadConfig, "roster skew must be between 1s and 300s")
+	}
+	if p.NonceCapacity < 0 {
+		return roster.NewError(roster.CodeBadConfig, "nonce_capacity must not be negative")
+	}
+	if p.NoncePerNodeCapacity < 0 {
+		return roster.NewError(roster.CodeBadConfig, "nonce_per_node_capacity must not be negative")
+	}
+	if p.BodyLimit < 0 {
+		return roster.NewError(roster.CodeBadConfig, "request_body_limit must not be negative")
+	}
+	if p.BodyLimit > 64<<20 {
+		return roster.NewError(roster.CodeBadConfig, "request_body_limit is unreasonably large")
+	}
+	for name, level := range p.ScopeTable {
+		if !roster.ValidScope(name) {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("invalid scope name %q in scope_table", name))
+		}
+		if level < 0 || level > 4 {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("scope_table level for %q must be 0..4", name))
+		}
+	}
+	for name, level := range p.RoleBaseline {
+		if !roster.ValidRole(name) {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("invalid role name %q in role_baseline", name))
+		}
+		if level < 0 || level > 3 {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("role_baseline level for %q must be 0..3", name))
+		}
+	}
+	return nil
+}
+
+func rosterFlatConfigured(c *Config) bool {
+	if c == nil {
+		return false
+	}
+	return strings.TrimSpace(c.RosterFile) != "" ||
+		strings.TrimSpace(c.AnchorFile) != "" ||
+		strings.TrimSpace(c.NodeID) != "" ||
+		c.ScopeTable != nil ||
+		c.RoleBaseline != nil ||
+		c.RosterSkew != 0 ||
+		c.NonceCapacity != 0 ||
+		c.NoncePerNodeCapacity != 0 ||
+		c.RequestBodyLimit != 0 ||
+		c.SuppressErrorCodes
+}
+
+func configSelectsRoster(c *Config) bool {
+	if c == nil {
+		return false
+	}
+	return (c.Policy != nil && c.Policy.IsRoster()) || rosterFlatConfigured(c)
+}
+
+func validatePolicyConfig(c *Config) error {
+	if c == nil {
+		return nil
+	}
+	if err := c.Policy.Validate(); err != nil {
+		return err
+	}
+	policyRoster := c.Policy != nil && c.Policy.IsRoster()
+	rosterSelected := policyRoster || rosterFlatConfigured(c)
+	tokenSelected := strings.TrimSpace(c.TokenFile) != "" || (c.Policy != nil && c.Policy.IsStaticToken())
+	if rosterSelected && tokenSelected {
+		return errors.New("configuration selects both roster and static-token policy")
+	}
+	return nil
 }
 
 // RosterPath returns the roster file path referenced by the policy block.
@@ -244,8 +380,8 @@ type Config struct {
 	RosterFile           string         `json:"roster_file,omitempty"`
 	AnchorFile           string         `json:"anchor_file,omitempty"`
 	NodeID               string         `json:"node_id,omitempty"`
-	ScopeTable           map[string]int `json:"scope_table,omitempty"`
-	RoleBaseline         map[string]int `json:"role_baseline,omitempty"`
+	ScopeTable           map[string]int `json:"scope_table,omitzero"`
+	RoleBaseline         map[string]int `json:"role_baseline,omitzero"`
 	RosterSkew           Duration       `json:"roster_skew,omitempty"`
 	NonceCapacity        int            `json:"nonce_capacity,omitempty"`
 	NoncePerNodeCapacity int            `json:"nonce_per_node_capacity,omitempty"`
@@ -268,6 +404,10 @@ type Config struct {
 
 	AgentPID   int    `json:"agent_pid,omitempty"`
 	AgentStart string `json:"agent_start,omitempty"`
+	// ReattachOnGone enables elastic static re-attach during gone retention.
+	// Standalone serve defaults false; the supervisor sets it only for static
+	// registrations that omit both agent_pid and agent_start.
+	ReattachOnGone bool `json:"reattach_on_gone,omitempty"`
 
 	PersistInterval      Duration `json:"persist_interval,omitempty"`
 	ProcessCheckInterval Duration `json:"process_check_interval,omitempty"`
@@ -444,10 +584,23 @@ func (c *Config) ResolveTokenFile() string {
 
 // IsRosterBackend reports whether the endpoint uses the roster-backed policy.
 func (c *Config) IsRosterBackend() bool {
+	if c == nil {
+		return false
+	}
+	if c.Policy != nil && c.Policy.IsRoster() {
+		return true
+	}
 	if strings.TrimSpace(c.RosterFile) != "" {
 		return true
 	}
-	return c.Policy != nil && c.Policy.IsRoster()
+	return rosterFlatConfigured(c)
+}
+
+// RosterStateFile returns the durable roster verification state base path for
+// one agent. It lives outside the disposable per-agent endpoint directory so
+// retirement and re-registration cannot erase trusted sequence or fork state.
+func RosterStateFile(runtimeDir, agentID string) string {
+	return filepath.Join(runtimeDir, "roster-state", agentID+".json")
 }
 
 // ResolveRosterFile returns the configured roster file path.
@@ -705,6 +858,14 @@ func shortenedAgentDirName(runtimeDir, agentID string) string {
 func (c *Config) DefaultConfig() error {
 	if err := ValidateAgentID(c.AgentID); err != nil {
 		return err
+	}
+	if err := validatePolicyConfig(c); err != nil {
+		return err
+	}
+	// Elastic re-attachment is only valid when neither configured identity
+	// field is present. Pinned configurations ignore an opt-in flag.
+	if c.AgentPID != 0 || strings.TrimSpace(c.AgentStart) != "" {
+		c.ReattachOnGone = false
 	}
 	if c.TLSConfigured() {
 		if strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "" {

@@ -59,6 +59,9 @@ type Endpoint struct {
 
 	ingest       *adapter.Ingest
 	reloadPolicy func() error
+
+	// checkProcessSample is an optional test hook replacing adapter.CheckProcess.
+	checkProcessSample func(pid int, expectedStart string) (endpoint.ProcessObservation, string)
 }
 
 func rosterLevelMap(in map[string]int) map[string]policy.Level {
@@ -90,6 +93,9 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	if cfg.StdioOnly && cfg.IsRosterBackend() {
 		return nil, fmt.Errorf("roster backend cannot serve unauthenticated fixed-level stdio")
 	}
+	if err := validateRosterBackendConfig(cfg); err != nil {
+		return nil, err
+	}
 	transport, err := prepareTransport(cfg)
 	if err != nil {
 		return nil, err
@@ -106,6 +112,9 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		return nil, err
 	}
 	_ = os.Chmod(layout.AgentDir, 0o700)
+	if err := os.MkdirAll(filepath.Dir(RosterStateFile(cfg.RuntimeDir, cfg.AgentID)), 0o700); err != nil {
+		return nil, err
+	}
 	lockFile, err := acquireFileLock(layout.LockFile)
 	if err != nil {
 		return nil, fmt.Errorf("endpoint %s is already running: %w", cfg.AgentID, err)
@@ -138,6 +147,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		releaseLock()
 		return nil, err
 	}
+	configuredHost, _ := os.Hostname()
 	store := endpoint.NewStore(endpoint.Config{
 		AgentID:         cfg.AgentID,
 		StaleAfter:      cfg.StaleAfter.Std(),
@@ -146,6 +156,9 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		ToolHangAfter:   cfg.ToolHangAfter.Std(),
 		AdapterTracking: true,
 		Redactor:        redactor,
+		Harness:         cfg.Harness,
+		Host:            configuredHost,
+		Retention:       cfg.Retention.Std(),
 	})
 
 	configuredPID := cfg.AgentPID
@@ -201,7 +214,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 			BodyLimit:            cfg.ResolveRequestBodyLimit(),
 			StartedAt:            time.Now().UTC(),
 			Logger:               logger,
-			ForkStateFile:        filepath.Join(layout.AgentDir, "roster-fork.json"),
+			ForkStateFile:        RosterStateFile(cfg.RuntimeDir, cfg.AgentID),
 			SuppressErrorCodes:   cfg.SuppressErrorCodes || (cfg.Policy != nil && cfg.Policy.SuppressErrorCodes),
 		}
 		rp, rerr := policy.NewRosterProvider(rc)
@@ -258,8 +271,8 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 	if cfg.Harness != "" {
 		store.SetRuntimeInfo(endpoint.Runtime{Harness: cfg.Harness})
 	}
-	if h, err := os.Hostname(); err == nil {
-		store.SetRuntimeInfo(endpoint.Runtime{Host: h})
+	if configuredHost != "" {
+		store.SetRuntimeInfo(endpoint.Runtime{Host: configuredHost})
 	}
 
 	stdioLevel := policy.LevelRuntime
@@ -313,7 +326,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		cancel:       cancel,
 		done:         make(chan struct{}),
 		now:          time.Now,
-		ingest:       adapter.NewIngest(adapter.IngestConfig{Store: store, AgentPID: cfg.AgentPID, AgentStart: cfg.AgentStart, StartedAtFixed: startedAtFixed}),
+		ingest:       adapter.NewIngest(adapter.IngestConfig{Store: store, AgentPID: cfg.AgentPID, AgentStart: cfg.AgentStart, StartedAtFixed: startedAtFixed, ReattachOnGone: cfg.ReattachOnGone}),
 		reloadPolicy: reloadPolicy,
 		tls:          transport.tlsEnabled,
 	}
@@ -456,7 +469,7 @@ func (e *Endpoint) setErr(err error) {
 
 func (e *Endpoint) startSockets() error {
 	if e.cfg.AdapterSocket != "" {
-		e.adapterSrv = adapter.NewServer(e.cfg.AdapterSocket, e.ingest, e.logger)
+		e.adapterSrv = adapter.NewServer(e.cfg.AdapterSocket, e, e.logger)
 		if err := e.adapterSrv.Start(); err != nil {
 			return fmt.Errorf("adapter socket: %w", err)
 		}
@@ -556,7 +569,6 @@ func (e *Endpoint) runLoop() {
 	defer processTicker.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	retention := e.cfg.Retention.Std()
 	persistInterval := e.cfg.PersistInterval.Std()
 	if persistInterval <= 0 {
 		persistInterval = 5 * time.Second
@@ -573,33 +585,39 @@ func (e *Endpoint) runLoop() {
 			e.checkProcess(now)
 		case now := <-tick.C:
 			e.persistState(persistInterval, false)
-			if gone, goneAt := e.store.IsGone(); gone {
-				if now.Sub(goneAt) >= retention {
-					if err := writeFileAtomic(e.layout.RetentionMarker, []byte(endpoint.FormatTime(now)+"\n"), 0o600); err != nil {
-						e.logger.Warn("writing retention marker failed", "error", err)
-					}
-					e.retired.Store(true)
-					e.logger.Info("retention elapsed after agent gone; endpoint exiting", "agent_id", e.cfg.AgentID, "gone_at", endpoint.FormatTime(goneAt))
-					e.normal.Store(true)
-					e.cancel()
-					return
+			if goneAt, expired := e.store.ExpireRetention(now); expired {
+				if err := writeFileAtomic(e.layout.RetentionMarker, []byte(endpoint.FormatTime(now)+"\n"), 0o600); err != nil {
+					e.logger.Warn("writing retention marker failed", "error", err)
 				}
+				e.retired.Store(true)
+				e.logger.Info("retention elapsed after agent gone; endpoint exiting", "agent_id", e.cfg.AgentID, "gone_at", endpoint.FormatTime(goneAt))
+				e.normal.Store(true)
+				e.cancel()
+				return
 			}
 		}
 	}
 }
 
 func (e *Endpoint) checkProcess(now time.Time) {
+	goneBefore, _ := e.store.IsGone()
 	pid, start := e.store.ProcessIdentity()
 	if pid > 0 {
-		obs, observedStart := adapter.CheckProcess(pid, start)
-		e.store.ObserveProcess(obs, observedStart, now)
+		check := e.checkProcessSample
+		if check == nil {
+			check = adapter.CheckProcess
+		}
+		obs, observedStart := check(pid, start)
+		e.store.ObserveProcessForIdentity(pid, start, obs, observedStart, now)
 	}
 	if e.store.AdapterConnected() {
 		adapterPID := e.store.AdapterPID()
 		if adapterPID > 0 && !adapter.PIDAlive(adapterPID) {
 			e.store.SetAdapterDisconnected(now)
 		}
+	}
+	if goneAfter, _ := e.store.IsGone(); !goneBefore && goneAfter {
+		e.persistState(0, false)
 	}
 }
 
@@ -687,9 +705,21 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 // The endpoint delegates adapter ingestion to the shared adapter.Ingest
 // validator so adapter-check produces the same verdict as the real path.
 
-// OnAdapterHello implements adapter.MessageSink.
+// OnAdapterHello implements adapter.MessageSink. Identity binds, re-attaches
+// and gone transitions force an immediate state write rather than waiting for
+// the periodic persist interval.
 func (e *Endpoint) OnAdapterHello(peer adapter.Peer, msg *adapter.Hello, at time.Time) error {
-	return e.ingest.OnAdapterHello(peer, msg, at)
+	beforePID, beforeStart := e.store.ProcessIdentity()
+	goneBefore, _ := e.store.IsGone()
+	if err := e.ingest.OnAdapterHello(peer, msg, at); err != nil {
+		return err
+	}
+	afterPID, afterStart := e.store.ProcessIdentity()
+	goneAfter, _ := e.store.IsGone()
+	if beforePID != afterPID || beforeStart != afterStart || goneBefore != goneAfter {
+		e.persistState(0, false)
+	}
+	return nil
 }
 
 // OnAdapterHeartbeat implements adapter.MessageSink.

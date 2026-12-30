@@ -405,6 +405,14 @@ type Config struct {
 	// Redactor is the ingestion-time secret detector set. Nil selects the
 	// default detector configuration.
 	Redactor *redact.Redactor
+	// Harness and Host are the configured runtime identity fields. They are
+	// re-applied after an in-place elastic re-attach reset.
+	Harness string
+	Host    string
+	// Retention is the gone retention window used to enforce the actual
+	// re-attach deadline. Zero disables deadline-based expiry unless the
+	// endpoint marks retirement explicitly.
+	Retention time.Duration
 }
 
 // IngestResult reports the outcome of ingesting a sensitive adapter field.
@@ -452,10 +460,12 @@ type Store struct {
 	outputBytes     uint64
 	cpuTicks        uint64
 
-	gone     bool
-	goneAt   time.Time
-	runtime  Runtime
-	progress Progress
+	gone      bool
+	goneAt    time.Time
+	retired   bool
+	retention time.Duration
+	runtime   Runtime
+	progress  Progress
 
 	adapterHello     bool
 	adapterAlive     bool
@@ -503,11 +513,12 @@ func NewStore(cfg Config) *Store {
 		red = redact.Default()
 	}
 	return &Store{
-		cfg:      cfg,
-		now:      cfg.Now,
-		red:      red,
-		changes:  make(chan struct{}),
-		withheld: make(map[string]struct{}),
+		cfg:       cfg,
+		now:       cfg.Now,
+		red:       red,
+		retention: cfg.Retention,
+		changes:   make(chan struct{}),
+		withheld:  make(map[string]struct{}),
 		avail: Availability{
 			Effective: StateUnknown,
 			Since:     FormatTime(cfg.Now()),
@@ -1341,6 +1352,26 @@ func (s *Store) Heartbeat(h Heartbeat) {
 func (s *Store) ObserveProcess(obs ProcessObservation, observedStart string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.applyProcessObservationLocked(obs, observedStart, at)
+}
+
+// ObserveProcessForIdentity applies a process observation only when the
+// sampled (pid, expectedStart) still matches the store's current identity.
+// A stale monitor sample for an old incarnation is ignored after re-attach.
+func (s *Store) ObserveProcessForIdentity(pid int, expectedStart string, obs ProcessObservation, observedStart string, at time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return false
+	}
+	if s.pid != pid || s.expectedStart != expectedStart {
+		return false
+	}
+	s.applyProcessObservationLocked(obs, observedStart, at)
+	return true
+}
+
+func (s *Store) applyProcessObservationLocked(obs ProcessObservation, observedStart string, at time.Time) {
 	if s.gone {
 		return
 	}
@@ -1376,6 +1407,184 @@ func (s *Store) ObserveProcess(obs ProcessObservation, observedStart string, at 
 	if changed {
 		s.bumpVersionLocked()
 	}
+}
+
+// MarkRetentionExpired records that the endpoint's gone retention period has
+// elapsed and the endpoint is retiring. Re-attach hellos are rejected after
+// this point even if shutdown has not completed. It never retires an endpoint
+// that has already left the gone state through an in-place re-attach.
+func (s *Store) MarkRetentionExpired() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.gone {
+		return
+	}
+	s.retired = true
+}
+
+func (s *Store) retentionElapsedLocked(now time.Time) bool {
+	if s.retention <= 0 || s.goneAt.IsZero() {
+		return false
+	}
+	return !now.Before(s.goneAt.Add(s.retention))
+}
+
+// RetentionExpired reports whether the retention period has elapsed.
+func (s *Store) RetentionExpired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.retentionExpiredLocked(s.now())
+}
+
+// RetentionExpiredAt reports whether the retention period has elapsed at now,
+// including the actual deadline before a timer tick records retirement.
+func (s *Store) RetentionExpiredAt(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.now()
+	}
+	return s.retentionExpiredLocked(now)
+}
+
+func (s *Store) retentionExpiredLocked(now time.Time) bool {
+	if s.retired {
+		return true
+	}
+	return s.gone && s.retentionElapsedLocked(now)
+}
+
+// ExpireRetention atomically retires the endpoint only if it is still gone and
+// its actual retention deadline has elapsed. A re-attached endpoint is never
+// retired by a stale expiry tick.
+func (s *Store) ExpireRetention(now time.Time) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.gone {
+		return time.Time{}, false
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	if s.retired || s.retentionElapsedLocked(now) {
+		s.retired = true
+		return s.goneAt, true
+	}
+	return s.goneAt, false
+}
+
+// ReattachResult reports the outcome of an atomic elastic re-attach attempt.
+type ReattachResult int
+
+const (
+	// ReattachAccepted means the old gone identity was replaced in place.
+	ReattachAccepted ReattachResult = iota
+	// ReattachIdentityChanged means the store identity no longer matches the
+	// identity sampled by the hello handler.
+	ReattachIdentityChanged
+	// ReattachRetentionExpired means the actual retention deadline elapsed or
+	// retirement was already recorded.
+	ReattachRetentionExpired
+)
+
+// TryResetForReattach atomically checks retirement, the actual gone deadline
+// and the current identity against the sampled old identity, then resets the
+// store to the newly verified live identity. Expiry and replacement are
+// mutually exclusive under the store lock. The retention deadline is evaluated
+// against the store clock sampled while holding the lock, not a timestamp
+// sampled before process verification; at is the new process-start timestamp.
+// The final now parameter is retained for caller compatibility and ignored.
+func (s *Store) TryResetForReattach(oldPID int, oldStart string, newPID int, newStart string, at, now time.Time) ReattachResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retired {
+		return ReattachRetentionExpired
+	}
+	if s.pid != oldPID || s.expectedStart != oldStart {
+		return ReattachIdentityChanged
+	}
+	if s.gone && s.retentionElapsedLocked(s.now()) {
+		s.retired = true
+		return ReattachRetentionExpired
+	}
+	s.resetForReattachLocked(newPID, newStart, at)
+	return ReattachAccepted
+}
+
+// ResetForReattach replaces the gone process identity with a freshly verified
+// live identity in place. It clears gone state, process evidence,
+// heartbeat/activity, progress, process-derived runtime and exit metadata, and
+// all sensitive and withheld state. Configured harness and host fields are
+// retained. Availability starts unknown until a fresh heartbeat arrives. It
+// refuses when the endpoint is already retired or past its retention deadline.
+func (s *Store) ResetForReattach(pid int, start string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retired {
+		return
+	}
+	now := s.now()
+	if at.After(now) {
+		now = at
+	}
+	if s.gone && s.retentionElapsedLocked(now) {
+		s.retired = true
+		return
+	}
+	s.resetForReattachLocked(pid, start, at)
+}
+
+func (s *Store) resetForReattachLocked(pid int, start string, at time.Time) {
+	if start != "" && !s.validStartToken(start) {
+		start = ""
+	}
+	if at.IsZero() {
+		at = s.now()
+	}
+	harness := s.runtime.Harness
+	if strings.TrimSpace(s.cfg.Harness) != "" {
+		harness = s.cfg.Harness
+	}
+	host := s.runtime.Host
+	if strings.TrimSpace(s.cfg.Host) != "" {
+		host = s.cfg.Host
+	}
+	s.gone = false
+	s.goneAt = time.Time{}
+	s.pid = pid
+	s.expectedStart = start
+	s.observedStart = ""
+	s.process = ProcessObservationUnknown
+	s.startedAt = at
+	s.heartbeatAt = time.Time{}
+	s.reportedState = ""
+	s.lastOutputAt = time.Time{}
+	s.lastCPUChangeAt = time.Time{}
+	s.outputBytes = 0
+	s.cpuTicks = 0
+	s.busySince = time.Time{}
+	s.lastProgressAt = time.Time{}
+	s.runtime = Runtime{
+		Harness:   harness,
+		Host:      host,
+		PID:       pid,
+		StartedAt: FormatTime(at),
+	}
+	s.progress = Progress{}
+	s.adapterHello = false
+	s.adapterAlive = false
+	s.adapterPID = 0
+	s.progressDeclared = false
+	s.activityDeclared = false
+	s.sensitive = nil
+	s.withheld = make(map[string]struct{})
+	s.withheldReason = ""
+	s.avail = Availability{
+		Effective: StateUnknown,
+		Since:     FormatTime(at),
+		Process:   ProcessUnknown,
+	}
+	s.bumpVersionLocked()
 }
 
 // MarkGone freezes the last snapshot and marks the agent gone with the child's

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,9 @@ type IngestConfig struct {
 	// StartedAtFixed reports whether a persisted non-zero process start time
 	// is already authoritative.
 	StartedAtFixed bool
+	// ReattachOnGone enables elastic static re-attach: a new verified live
+	// process identity may replace a gone identity during gone retention.
+	ReattachOnGone bool
 }
 
 // Ingest validates adapter messages against an endpoint store and applies
@@ -31,16 +35,34 @@ type Ingest struct {
 
 	adapterGen     uint64
 	startedAtFixed bool
+	reattachOnGone bool
+
+	// checkProcess is an optional test hook replacing CheckProcess.
+	checkProcess func(pid int, expectedStart string) (endpoint.ProcessObservation, string)
 }
 
 // NewIngest creates a shared ingestion validator for store.
 func NewIngest(cfg IngestConfig) *Ingest {
+	// Re-attachment is only valid for an unbound elastic endpoint. Explicit
+	// configured identity fields pin the endpoint even if the caller also set
+	// ReattachOnGone.
+	reattach := cfg.ReattachOnGone &&
+		cfg.AgentPID == 0 && strings.TrimSpace(cfg.AgentStart) == ""
 	return &Ingest{
 		store:          cfg.Store,
 		cfgPID:         cfg.AgentPID,
 		cfgStart:       cfg.AgentStart,
 		startedAtFixed: cfg.StartedAtFixed,
+		reattachOnGone: reattach,
+		checkProcess:   CheckProcess,
 	}
+}
+
+func (v *Ingest) observeProcess(pid int, expectedStart string) (endpoint.ProcessObservation, string) {
+	if v.checkProcess != nil {
+		return v.checkProcess(pid, expectedStart)
+	}
+	return CheckProcess(pid, expectedStart)
 }
 
 func (v *Ingest) currentAdapter(peer Peer) bool {
@@ -145,6 +167,92 @@ func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 		}
 	}
 	reqPID, reqStart := msg.AgentPID, msg.AgentStart
+	if reqPID < 0 {
+		return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "must not be negative"}
+	}
+	gone, _ := v.store.IsGone()
+	if gone && v.store.RetentionExpiredAt(at) {
+		return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "re-attach not allowed after retention expired"}
+	}
+
+	// Decide whether this hello attempts to replace a monitored identity with
+	// a new process incarnation. Terminal hellos for the old identity are left
+	// to the v1 gone path below.
+	reattachCandidate := false
+	if reqPID > 0 && monitoredPID > 0 {
+		if reqPID != monitoredPID {
+			reattachCandidate = true
+		} else if reqStart != "" && reqStart != monitoredStart {
+			obsNew, observedNew := v.observeProcess(reqPID, "")
+			if obsNew == endpoint.ProcessObservationAlive &&
+				observedNew != "" && observedNew != monitoredStart &&
+				reqStart == observedNew {
+				reattachCandidate = true
+			}
+		} else if reqStart == "" && v.reattachOnGone {
+			obsOld, _ := v.observeProcess(monitoredPID, monitoredStart)
+			obsNew, observedNew := v.observeProcess(reqPID, "")
+			if obsOld == endpoint.ProcessObservationGone &&
+				obsNew == endpoint.ProcessObservationAlive &&
+				observedNew != "" && observedNew != monitoredStart {
+				reattachCandidate = true
+			}
+		}
+	}
+	if reattachCandidate {
+		if !v.reattachOnGone {
+			if gone {
+				// Pinned identity: a published gone slot never releases to a
+				// new process incarnation.
+				return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "re-attach not allowed for pinned agent identity"}
+			}
+			// While alive, pinned endpoints keep the existing v1 mismatch
+			// rejection paths below.
+		} else {
+			if monitoredPID <= 0 {
+				return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "cannot confirm monitored process is gone for re-attach"}
+			}
+			obsOld, _ := v.observeProcess(monitoredPID, monitoredStart)
+			switch obsOld {
+			case endpoint.ProcessObservationGone:
+				obsNew, observedNew := v.observeProcess(reqPID, "")
+				switch obsNew {
+				case endpoint.ProcessObservationGone:
+					return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "new agent process is not alive for re-attach"}
+				case endpoint.ProcessObservationAlive:
+					if observedNew == "" {
+						return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "cannot verify agent process identity"}
+					}
+					if reqStart != "" && reqStart != observedNew {
+						return &RejectError{Rejected: []string{"hello.agent_start"}, Reason: "agent_start does not match process"}
+					}
+					started := at
+					if !helloStarted.IsZero() {
+						started = helloStarted
+					}
+					switch v.store.TryResetForReattach(monitoredPID, monitoredStart, reqPID, observedNew, started, time.Time{}) {
+					case endpoint.ReattachRetentionExpired:
+						return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "re-attach not allowed after retention expired"}
+					case endpoint.ReattachIdentityChanged:
+						return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "cannot confirm monitored process is gone for re-attach"}
+					case endpoint.ReattachAccepted:
+						v.startedAtFixed = !helloStarted.IsZero()
+						v.store.ObserveProcess(endpoint.ProcessObservationAlive, observedNew, at)
+						v.acceptHello(peer, msg, at)
+						return nil
+					}
+				default:
+					return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "cannot verify agent process identity"}
+				}
+			case endpoint.ProcessObservationAlive:
+				// Old process is still alive: keep the existing v1 live mismatch
+				// rejection paths below.
+			default:
+				return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "cannot confirm monitored process is gone for re-attach"}
+			}
+		}
+	}
+
 	pid, start := monitoredPID, monitoredStart
 	if reqPID > 0 {
 		if cfgPID > 0 && reqPID != cfgPID {
@@ -154,10 +262,8 @@ func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 			return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "agent_pid does not match monitored process"}
 		}
 		pid = reqPID
-	} else if reqPID < 0 {
-		return &RejectError{Rejected: []string{"hello.agent_pid"}, Reason: "must not be negative"}
 	}
-	if gone, _ := v.store.IsGone(); gone {
+	if gone {
 		// The endpoint may have observed the agent's death during startup,
 		// before the adapter connected. A terminal hello must present the
 		// monitored identity so an unrelated adapter cannot become current and
@@ -184,7 +290,7 @@ func (v *Ingest) OnAdapterHello(peer Peer, msg *Hello, at time.Time) error {
 		return nil
 	}
 	if pid > 0 {
-		obs, observed := CheckProcess(pid, "")
+		obs, observed := v.observeProcess(pid, "")
 		if obs == endpoint.ProcessObservationGone {
 			// The adapter declared an agent identity whose process is already
 			// absent (or was observed gone while verifying it). The identity can

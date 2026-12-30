@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/mcpserver"
 	"github.com/mmini-bot/agentstatus/roster"
@@ -28,6 +29,71 @@ type transportSetup struct {
 	tlsEnabled       bool
 	allowNonLoopback bool
 	leaf             *x509.Certificate
+}
+
+// validateRosterBackendConfig refuses invalid policy settings, mixed
+// roster/static-token configurations, and roster-backed configurations that are
+// missing required roster settings before any listener or socket is opened.
+func validateRosterBackendConfig(cfg Config) error {
+	if err := validatePolicyConfig(&cfg); err != nil {
+		return err
+	}
+	if !configSelectsRoster(&cfg) {
+		return nil
+	}
+	if strings.TrimSpace(cfg.ResolveRosterFile()) == "" {
+		return errors.New("roster backend requires a roster file")
+	}
+	if strings.TrimSpace(cfg.ResolveAnchorFile()) == "" {
+		return errors.New("roster backend requires an anchor file")
+	}
+	if !roster.ValidNodeID(cfg.ResolveNodeID()) {
+		return errors.New("roster backend requires a valid node_id")
+	}
+	if err := validateRosterPolicyFieldsRosterConfig(cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRosterPolicyFieldsRosterConfig(cfg Config) error {
+	if cfg.Policy != nil && cfg.Policy.IsRoster() {
+		if err := validateRosterPolicyFields(cfg.Policy); err != nil {
+			return err
+		}
+	}
+	if cfg.RosterSkew != 0 && (cfg.RosterSkew.Std() < time.Second || cfg.RosterSkew.Std() > 300*time.Second) {
+		return roster.NewError(roster.CodeBadConfig, "roster_skew must be between 1s and 300s")
+	}
+	if cfg.NonceCapacity < 0 {
+		return roster.NewError(roster.CodeBadConfig, "nonce_capacity must not be negative")
+	}
+	if cfg.NoncePerNodeCapacity < 0 {
+		return roster.NewError(roster.CodeBadConfig, "nonce_per_node_capacity must not be negative")
+	}
+	if cfg.RequestBodyLimit < 0 {
+		return roster.NewError(roster.CodeBadConfig, "request_body_limit must not be negative")
+	}
+	if cfg.RequestBodyLimit > 64<<20 {
+		return roster.NewError(roster.CodeBadConfig, "request_body_limit is unreasonably large")
+	}
+	for name, level := range cfg.ScopeTable {
+		if !roster.ValidScope(name) {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("invalid scope name %q in scope_table", name))
+		}
+		if level < 0 || level > 4 {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("scope_table level for %q must be 0..4", name))
+		}
+	}
+	for name, level := range cfg.RoleBaseline {
+		if !roster.ValidRole(name) {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("invalid role name %q in role_baseline", name))
+		}
+		if level < 0 || level > 3 {
+			return roster.NewError(roster.CodeBadConfig, fmt.Sprintf("role_baseline level for %q must be 0..3", name))
+		}
+	}
+	return nil
 }
 
 // prepareTransport applies the section 6 transport security startup rules and
