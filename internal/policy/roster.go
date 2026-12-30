@@ -245,23 +245,22 @@ func loadVerifiedRosterForOwnership(cfg RosterConfig) (*roster.Snapshot, error) 
 	if skew < time.Second || skew > 300*time.Second {
 		return unavailable("skew must be between 1s and 300s")
 	}
-	anchorData, err := os.ReadFile(cfg.AnchorPath)
+	anchorData, err := readRosterFileBounded(cfg.AnchorPath, roster.MaxFileSize)
 	if err != nil {
+		if errors.Is(err, errRosterFileTooLarge) {
+			return unavailable("anchor file exceeds 8 MiB")
+		}
 		return unavailable("anchor file is unreadable")
 	}
 	anchor, err := roster.ParseAnchor(anchorData)
 	if err != nil {
 		return unavailable("anchor file is malformed")
 	}
-	info, err := os.Stat(cfg.Path)
+	data, err := readRosterFileBounded(cfg.Path, roster.MaxFileSize)
 	if err != nil {
-		return unavailable("roster file is unreadable")
-	}
-	if info.Size() > roster.MaxFileSize {
-		return unavailable("roster file exceeds 8 MiB")
-	}
-	data, err := os.ReadFile(cfg.Path)
-	if err != nil {
+		if errors.Is(err, errRosterFileTooLarge) {
+			return unavailable("roster file exceeds 8 MiB")
+		}
 		return unavailable("roster file is unreadable")
 	}
 	logger := cfg.Logger
@@ -420,7 +419,7 @@ func NewRosterProvider(cfg RosterConfig) (*RosterProvider, error) {
 
 	var anchor *roster.Anchor
 	if strings.TrimSpace(cfg.AnchorPath) != "" {
-		data, err := os.ReadFile(cfg.AnchorPath)
+		data, err := readRosterFileBounded(cfg.AnchorPath, roster.MaxFileSize)
 		if err != nil {
 			p.anchorErr = roster.NewError(roster.CodeNoAnchor, "reading anchor file failed")
 			logger.Error("roster anchor unavailable; callers fail closed to level 0", "error", err)
@@ -598,7 +597,9 @@ func (p *RosterProvider) ExpectedAudience() string {
 	if p == nil {
 		return ""
 	}
-	p.ensureFresh()
+	if err := p.ensureFresh(); err != nil {
+		return ""
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	snap := p.verifier.CurrentSnapshot()
@@ -649,36 +650,51 @@ func (p *RosterProvider) Reload() error {
 	return err
 }
 
-func (p *RosterProvider) ensureFresh() {
+func (p *RosterProvider) ensureFresh() error {
 	if p == nil {
-		return
+		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	info, err := os.Stat(p.cfg.Path)
+	info, err := probeRosterFileBounded(p.cfg.Path)
 	if err != nil {
 		if !p.missing {
 			p.missing = true
 			p.logger.Error("roster file unavailable; keeping current roster for chaining",
 				"code", roster.CodeIOError)
 		}
-		return
+		if isRosterFilePoolFailure(err) {
+			return err
+		}
+		return nil
 	}
 	sameFile := !p.missing && p.loadedOnce && info.ModTime().Equal(p.lastMod) && info.Size() == p.lastSize
 	if sameFile && !p.shouldRetryLocked(p.now()) {
-		return
+		return nil
 	}
 	if err := p.reloadLocked(true); err != nil {
 		p.logger.Warn("roster candidate refused; previous roster kept when valid",
 			"code", roster.ErrorCode(err))
+		if isRosterFilePoolFailure(err) {
+			return err
+		}
 	}
+	return nil
+}
+
+func isRosterFilePoolFailure(err error) bool {
+	return errors.Is(err, errRosterFileReadBusy) || errors.Is(err, errRosterFileTimeout)
 }
 
 func (p *RosterProvider) reloadLocked(force bool) error {
-	info, err := os.Stat(p.cfg.Path)
+	info, err := probeRosterFileBounded(p.cfg.Path)
 	if err != nil {
 		p.missing = true
-		return roster.NewError(roster.CodeIOError, "roster file is unreadable")
+		rerr := roster.NewError(roster.CodeIOError, "roster file is unreadable")
+		if isRosterFilePoolFailure(err) {
+			return fmt.Errorf("%w: %w", rerr, err)
+		}
+		return rerr
 	}
 	if info.Size() > roster.MaxFileSize {
 		p.lastMod = info.ModTime()
@@ -691,10 +707,22 @@ func (p *RosterProvider) reloadLocked(force bool) error {
 	if !force && !p.missing && p.loadedOnce && info.ModTime().Equal(p.lastMod) && info.Size() == p.lastSize {
 		return nil
 	}
-	data, err := os.ReadFile(p.cfg.Path)
+	data, err := readRosterFileBounded(p.cfg.Path, roster.MaxFileSize)
 	if err != nil {
+		if errors.Is(err, errRosterFileTooLarge) {
+			p.lastMod = info.ModTime()
+			p.lastSize = info.Size()
+			p.loadedOnce = true
+			p.missing = false
+			p.clearRetryLocked()
+			return roster.NewError(roster.CodeTooLarge, "roster file exceeds 8 MiB")
+		}
 		p.missing = true
-		return roster.NewError(roster.CodeIOError, "roster file is unreadable")
+		rerr := roster.NewError(roster.CodeIOError, "roster file is unreadable")
+		if isRosterFilePoolFailure(err) {
+			return fmt.Errorf("%w: %w", rerr, err)
+		}
+		return rerr
 	}
 	p.lastMod = info.ModTime()
 	p.lastSize = info.Size()
@@ -849,6 +877,7 @@ func (p *RosterProvider) loadStateLocked() {
 	if path == "" {
 		return
 	}
+	const stateReadMax = 2 * roster.MaxFileSize
 	fail := func(reason string, err error) {
 		if err != nil {
 			p.logger.Warn(reason+"; failing closed", "error", err)
@@ -858,7 +887,7 @@ func (p *RosterProvider) loadStateLocked() {
 		p.verifier.RestoreForkState(roster.MaxSequence)
 	}
 	statePath := acceptedStatePath(path)
-	data, err := os.ReadFile(statePath)
+	data, err := readRosterFileBounded(statePath, stateReadMax)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			fail("unreadable roster verification state", err)
@@ -875,7 +904,7 @@ func (p *RosterProvider) loadStateLocked() {
 			return
 		}
 	}
-	data, err = os.ReadFile(path)
+	data, err = readRosterFileBounded(path, stateReadMax)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			fail("unreadable roster fork state", err)
@@ -961,7 +990,7 @@ func (p *RosterProvider) validSnapshot() (*roster.Snapshot, *authError) {
 }
 
 func (p *RosterProvider) validSnapshotAt(now time.Time) (*roster.Snapshot, *authError) {
-	p.ensureFresh()
+	freshErr := p.ensureFresh()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.anchorErr != nil {
@@ -969,6 +998,9 @@ func (p *RosterProvider) validSnapshotAt(now time.Time) (*roster.Snapshot, *auth
 	}
 	if p.stateErr != nil {
 		return nil, p.makeAuthError(roster.CodeIOError, http.StatusUnauthorized, 0, "roster state persistence failed")
+	}
+	if freshErr != nil {
+		return nil, p.makeAuthError(roster.CodeIOError, http.StatusUnauthorized, 0, "roster file freshness check failed")
 	}
 	snap := p.verifier.CurrentSnapshot()
 	if snap == nil {

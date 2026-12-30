@@ -596,11 +596,12 @@ func (c *Config) IsRosterBackend() bool {
 	return rosterFlatConfigured(c)
 }
 
-// RosterStateFile returns the durable roster verification state base path for
-// one agent. It lives outside the disposable per-agent endpoint directory so
-// retirement and re-registration cannot erase trusted sequence or fork state.
+// RosterStateFile returns the roster verification history base path for one
+// agent. It is the same per-agent file used by 1.0.1: the endpoint persists
+// the fork state at this path and the accepted sequence history in its .state
+// companion. Runtime cleanup preserves both files in place.
 func RosterStateFile(runtimeDir, agentID string) string {
-	return filepath.Join(runtimeDir, "roster-state", agentID+".json")
+	return filepath.Join(LayoutFor(runtimeDir, agentID).AgentDir, "roster-fork.json")
 }
 
 // ResolveRosterFile returns the configured roster file path.

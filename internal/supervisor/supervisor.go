@@ -57,15 +57,35 @@ type agentState struct {
 	cancel context.CancelFunc
 }
 
+// pendingRegistration is a recovery waiting for its reserved listen address
+// to become available. The reservation holds both the agent ID and listen
+// address until recovery succeeds, fails, or is cancelled.
+type pendingRegistration struct {
+	reg    Registration
+	layout serve.Layout
+	listen string
+}
+
+// registrationLock serializes registration transitions for one agent ID. The
+// map entry is reference counted so idle IDs do not accumulate.
+type registrationLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Supervisor manages endpoint processes for one host.
 type Supervisor struct {
-	opts   Options
-	logger *slog.Logger
-	now    func() time.Time
+	opts           Options
+	logger         *slog.Logger
+	now            func() time.Time
+	ownershipCheck func(policy.RosterConfig) error
 
 	mu          sync.Mutex
 	lifecycleMu sync.Mutex
+	regLocksMu  sync.Mutex
+	regLocks    map[string]*registrationLock
 	agents      map[string]*agentState
+	pending     map[string]*pendingRegistration
 	ctx         context.Context
 	cancel      context.CancelFunc
 	ln          *net.UnixListener
@@ -85,9 +105,6 @@ func New(opts Options) (*Supervisor, error) {
 	if err := os.Chmod(opts.RuntimeDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(opts.RuntimeDir, "roster-state"), 0o700); err != nil {
-		return nil, err
-	}
 	if opts.PortMin != 0 || opts.PortMax != 0 {
 		if opts.PortMin <= 0 || opts.PortMax <= 0 || opts.PortMin > opts.PortMax || opts.PortMax > 65535 {
 			return nil, fmt.Errorf("invalid port range %d-%d", opts.PortMin, opts.PortMax)
@@ -102,14 +119,44 @@ func New(opts Options) (*Supervisor, error) {
 		now = time.Now
 	}
 	s := &Supervisor{
-		opts:      opts,
-		logger:    logger,
-		now:       now,
-		agents:    make(map[string]*agentState),
-		nextPort:  opts.PortMin,
-		indexPath: filepath.Join(opts.RuntimeDir, "index.json"),
+		opts:           opts,
+		logger:         logger,
+		now:            now,
+		ownershipCheck: policy.CheckRosterAgentOwnership,
+		regLocks:       make(map[string]*registrationLock),
+		agents:         make(map[string]*agentState),
+		pending:        make(map[string]*pendingRegistration),
+		nextPort:       opts.PortMin,
+		indexPath:      filepath.Join(opts.RuntimeDir, "index.json"),
 	}
 	return s, nil
+}
+
+// acquireRegistrationLock takes the per-agent registration lock for agentID
+// and returns its release function. Unrelated agent IDs proceed independently.
+func (s *Supervisor) acquireRegistrationLock(agentID string) func() {
+	s.regLocksMu.Lock()
+	if s.regLocks == nil {
+		s.regLocks = make(map[string]*registrationLock)
+	}
+	lock := s.regLocks[agentID]
+	if lock == nil {
+		lock = &registrationLock{}
+		s.regLocks[agentID] = lock
+	}
+	lock.refs++
+	s.regLocksMu.Unlock()
+
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		s.regLocksMu.Lock()
+		lock.refs--
+		if lock.refs == 0 && s.regLocks[agentID] == lock {
+			delete(s.regLocks, agentID)
+		}
+		s.regLocksMu.Unlock()
+	}
 }
 
 // Options returns the effective options.
@@ -575,6 +622,7 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 	}
 
 	var toLaunch []*agentState
+	var pending []*pendingRegistration
 	seen := map[string]bool{}
 
 	// Helper to process one registration in deterministic order. All map and
@@ -656,6 +704,12 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 			_ = os.Remove(layout.RetentionMarker)
 			st, err := s.initFreshState(reg, layout)
 			if err != nil {
+				if isListenProbeFailure(err) {
+					s.logger.Warn("listen address unavailable during recovery; will retry",
+						"agent_id", id, "listen", reg.Listen, "error", err)
+					pending = append(pending, s.reservePending(reg, layout, err))
+					return
+				}
 				s.logger.Error("registering static agent failed", "agent_id", id, "error", err)
 				return
 			}
@@ -670,7 +724,7 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 			} else if pidFileAlive {
 				s.stopVerifiedEndpoint(pidf, startf)
 			}
-			_ = os.RemoveAll(layout.AgentDir)
+			s.removeAgentDirPreservingRosterHistory(id, layout)
 			return
 		}
 		if identityValid && identity.Address == reg.Listen &&
@@ -692,6 +746,12 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 		_ = os.Remove(layout.RetentionMarker)
 		st, err := s.initFreshState(reg, layout)
 		if err != nil {
+			if isListenProbeFailure(err) {
+				s.logger.Warn("listen address unavailable during recovery; will retry",
+					"agent_id", id, "listen", reg.Listen, "error", err)
+				pending = append(pending, s.reservePending(reg, layout, err))
+				return
+			}
 			s.logger.Error("restarting persisted agent failed", "agent_id", id, "error", err)
 			return
 		}
@@ -721,7 +781,83 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 	for _, st := range toLaunch {
 		s.launch(ctx, st)
 	}
+	for _, p := range pending {
+		go s.recoverPendingRegistration(ctx, p)
+	}
 	return nil
+}
+
+// recoverPendingRegistration retries a registration whose explicit persisted
+// listen address was transiently unavailable during recovery. It keeps the
+// same listen address and never allocates an alternate port.
+func (s *Supervisor) recoverPendingRegistration(ctx context.Context, p *pendingRegistration) {
+	defer s.releasePendingRegistration(p)
+	reg, layout := p.reg, p.layout
+	backoff := s.opts.BackoffBase
+	for {
+		if !sleepContext(ctx, backoff) {
+			return
+		}
+		st, err := s.initFreshState(reg, layout)
+		if err == nil {
+			s.launch(ctx, st)
+			return
+		}
+		if !isListenProbeFailure(err) {
+			s.logger.Error("registering recovered agent failed", "agent_id", reg.AgentID, "error", err)
+			return
+		}
+		s.logger.Warn("listen address still unavailable during recovery; retrying",
+			"agent_id", reg.AgentID, "listen", reg.Listen, "error", err)
+		backoff = nextBackoff(backoff, s.opts.BackoffMax)
+	}
+}
+
+func (s *Supervisor) reservePending(reg Registration, layout serve.Layout, probeErr error) *pendingRegistration {
+	listen := strings.TrimSpace(reg.Listen)
+	var probe *listenProbeError
+	if errors.As(probeErr, &probe) && probe.address != "" {
+		listen = probe.address
+	}
+	p := &pendingRegistration{reg: reg, layout: layout, listen: listen}
+	s.mu.Lock()
+	if s.pending == nil {
+		s.pending = make(map[string]*pendingRegistration)
+	}
+	s.pending[reg.AgentID] = p
+	s.mu.Unlock()
+	return p
+}
+
+func (s *Supervisor) releasePendingRegistration(p *pendingRegistration) {
+	if p == nil {
+		return
+	}
+	s.mu.Lock()
+	if cur := s.pending[p.reg.AgentID]; cur == p {
+		delete(s.pending, p.reg.AgentID)
+	}
+	s.mu.Unlock()
+}
+
+// pendingReservationConflict reports whether a registration conflicts with a
+// pending recovery reservation for its agent ID or requested listen address.
+func (s *Supervisor) pendingReservationConflict(agentID, listen string) (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.pending[agentID]; ok {
+		return true, "agent already registered"
+	}
+	requested := strings.TrimSpace(listen)
+	if requested == "" {
+		return false, ""
+	}
+	for _, p := range s.pending {
+		if p.listen != "" && sameListenAddress(p.listen, requested) {
+			return true, fmt.Sprintf("listen address %s is already reserved", requested)
+		}
+	}
+	return false, ""
 }
 
 func sameEndpointConfig(a, b Registration) bool {
@@ -758,11 +894,61 @@ func (s *Supervisor) addressReserved(agentID, addr string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, st := range s.agents {
-		if id != agentID && st.reg.Listen == addr {
+		if id != agentID && sameListenAddress(st.reg.Listen, addr) {
+			return true
+		}
+	}
+	for id, p := range s.pending {
+		if id != agentID && p.listen != "" && sameListenAddress(p.listen, addr) {
 			return true
 		}
 	}
 	return false
+}
+
+const (
+	rosterHistoryFile      = "roster-fork.json"
+	rosterHistoryStateFile = rosterHistoryFile + ".state"
+)
+
+func isRosterHistoryFile(name string) bool {
+	return name == rosterHistoryFile || name == rosterHistoryStateFile
+}
+
+// removeAgentDirPreservingRosterHistory deletes the disposable per-agent
+// runtime directory contents while keeping the roster verification history
+// files in place. If no roster history exists the now-empty directory is
+// removed as well.
+func removeAgentDirPreservingRosterHistory(layout serve.Layout) error {
+	entries, err := os.ReadDir(layout.AgentDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	preserved := false
+	for _, entry := range entries {
+		if isRosterHistoryFile(entry.Name()) {
+			preserved = true
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(layout.AgentDir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	if !preserved {
+		if err := os.Remove(layout.AgentDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Supervisor) removeAgentDirPreservingRosterHistory(agentID string, layout serve.Layout) {
+	if err := removeAgentDirPreservingRosterHistory(layout); err != nil {
+		s.logger.Warn("removing agent runtime directory failed", "agent_id", agentID, "error", err)
+	}
 }
 
 // cleanupEndpointDirForOrdinaryRecovery removes stale runtime coordination
@@ -775,13 +961,11 @@ func cleanupEndpointDirForOrdinaryRecovery(layout serve.Layout) {
 	_ = os.Remove(layout.StatusSocket)
 }
 
-// cleanupEndpointDirForFreshGeneration removes the full disposable endpoint
-// state, including state.json and the retention marker, before a new
+// cleanupEndpointDirForFreshGeneration removes everything in the disposable
+// endpoint directory except roster verification history before a new
 // generation starts.
 func cleanupEndpointDirForFreshGeneration(layout serve.Layout) {
-	cleanupEndpointDirForOrdinaryRecovery(layout)
-	_ = os.Remove(layout.StateFile)
-	_ = os.Remove(layout.RetentionMarker)
+	_ = removeAgentDirPreservingRosterHistory(layout)
 }
 
 func cleanupEndpointDirForRestart(layout serve.Layout) {
@@ -799,7 +983,7 @@ func (s *Supervisor) initFreshState(reg Registration, layout serve.Layout) (*age
 		s.mu.Unlock()
 		return nil, errors.New("agent already registered")
 	}
-	addr, err := s.allocateListenLocked(reg.Listen, registrationTLSConfigured(reg))
+	addr, err := s.allocateListenLockedFor(reg.AgentID, reg.Listen, registrationTLSConfigured(reg))
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -847,7 +1031,30 @@ func endpointURL(reg Registration, addr string) string {
 	return scheme + "://" + addr + "/mcp"
 }
 
+// listenProbeError reports that the supervisor could not bind an explicit
+// listen address while probing availability. Recovery retries this failure
+// with backoff using the same address.
+type listenProbeError struct {
+	address string
+	err     error
+}
+
+func (e *listenProbeError) Error() string {
+	return fmt.Sprintf("listen address %s is unavailable: %v", e.address, e.err)
+}
+
+func (e *listenProbeError) Unwrap() error { return e.err }
+
+func isListenProbeFailure(err error) bool {
+	var target *listenProbeError
+	return errors.As(err, &target)
+}
+
 func (s *Supervisor) allocateListenLocked(requested string, tlsConfigured bool) (string, error) {
+	return s.allocateListenLockedFor("", requested, tlsConfigured)
+}
+
+func (s *Supervisor) allocateListenLockedFor(agentID, requested string, tlsConfigured bool) (string, error) {
 	// Parse an explicit listen address, if any, and keep only its host.
 	host := s.opts.ListenHost
 	if strings.TrimSpace(requested) != "" {
@@ -875,12 +1082,12 @@ func (s *Supervisor) allocateListenLocked(requested string, tlsConfigured bool) 
 			if err != nil {
 				return "", err
 			}
-			if s.addressInUseLocked(normalized) {
+			if s.addressInUseByOtherLocked(agentID, normalized) {
 				return "", fmt.Errorf("listen address %s is already reserved", normalized)
 			}
 			ln, err := net.Listen("tcp", normalized)
 			if err != nil {
-				return "", fmt.Errorf("listen address %s is unavailable: %w", normalized, err)
+				return "", &listenProbeError{address: normalized, err: err}
 			}
 			_ = ln.Close()
 			return normalized, nil
@@ -907,7 +1114,7 @@ func (s *Supervisor) allocateListenLocked(requested string, tlsConfigured bool) 
 			if err != nil {
 				return "", err
 			}
-			if s.addressInUseLocked(addr) {
+			if s.addressInUseByOtherLocked(agentID, addr) {
 				continue
 			}
 			ln, err := net.Listen("tcp", addr)
@@ -927,7 +1134,7 @@ func (s *Supervisor) allocateListenLocked(requested string, tlsConfigured bool) 
 		port := ln.Addr().(*net.TCPAddr).Port
 		_ = ln.Close()
 		addr := net.JoinHostPort(host, strconv.Itoa(port))
-		if s.addressInUseLocked(addr) {
+		if s.addressInUseByOtherLocked(agentID, addr) {
 			continue
 		}
 		if !tlsConfigured {
@@ -941,8 +1148,17 @@ func (s *Supervisor) allocateListenLocked(requested string, tlsConfigured bool) 
 }
 
 func (s *Supervisor) addressInUseLocked(addr string) bool {
-	for _, st := range s.agents {
-		if st.reg.Listen == addr {
+	return s.addressInUseByOtherLocked("", addr)
+}
+
+func (s *Supervisor) addressInUseByOtherLocked(agentID, addr string) bool {
+	for id, st := range s.agents {
+		if id != agentID && sameListenAddress(st.reg.Listen, addr) {
+			return true
+		}
+	}
+	for id, p := range s.pending {
+		if id != agentID && p.listen != "" && sameListenAddress(p.listen, addr) {
 			return true
 		}
 	}
@@ -997,6 +1213,9 @@ func writeControlReply(conn net.Conn, resp RegisterResponse) {
 func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) RegisterResponse {
 	if err := serve.ValidateAgentID(req.AgentID); err != nil {
 		return RegisterResponse{OK: false, Reason: err.Error()}
+	}
+	if conflict, reason := s.pendingReservationConflict(req.AgentID, req.Listen); conflict {
+		return RegisterResponse{OK: false, Reason: reason}
 	}
 	if req.AgentPID <= 0 {
 		return RegisterResponse{OK: false, Reason: "agent_pid must be positive"}
@@ -1057,79 +1276,100 @@ func (s *Supervisor) handleRegister(ctx context.Context, req RegisterRequest) Re
 	layout := serve.LayoutFor(s.opts.RuntimeDir, reg.AgentID)
 	rosterSelected := reg.resolvedRoster().Selected
 	var rosterNodeListen string
-	if rosterSelected {
-		rcfg := rosterConfigForRegistration(reg, layout)
-		if err := policy.CheckRosterAgentOwnership(rcfg); err != nil {
-			if errors.Is(err, policy.ErrRosterAgentNotOwned) {
-				return RegisterResponse{OK: false, Reason: "roster_agent_not_owned"}
-			}
-			return RegisterResponse{OK: false, Reason: "roster_unavailable"}
-		}
-		if listen, err := policy.RosterNodeListen(rcfg); err == nil {
-			rosterNodeListen = listen
-		}
-	}
+	var st *agentState
+	if resp, ok := func() (RegisterResponse, bool) {
+		// Serialize registration transitions and ownership verification per
+		// agent ID so a duplicate or concurrent handler for this agent cannot
+		// overwrite or clear the roster history owned by a live endpoint, or
+		// race another handler's verification persistence, while unrelated
+		// agents register independently. The lock is held through publication.
+		releaseRegistration := s.acquireRegistrationLock(reg.AgentID)
+		defer releaseRegistration()
 
-	// If the current registration is failed, stop and wait for its manager
-	// before replacing it. Replacement and cleanup are mutually exclusive with
-	// retirement through lifecycleMu.
-	s.mu.Lock()
-	existing := s.agents[reg.AgentID]
-	var existingStatus string
-	var existingDone chan struct{}
-	if existing != nil {
-		existingStatus = existing.status
-		existingDone = existing.done
-	}
-	s.mu.Unlock()
-	if existing != nil {
-		if existingStatus != StatusFailed {
-			return RegisterResponse{OK: false, Reason: "agent already registered"}
-		}
-		if existingDone != nil {
-			select {
-			case <-existingDone:
-			case <-ctx.Done():
-				return RegisterResponse{OK: false, Reason: "supervisor shutting down"}
-			}
-		}
-		s.lifecycleMu.Lock()
+		// Reject or replace an existing registration before any
+		// history-persisting roster verification. A live endpoint owns its
+		// roster history, so duplicate registrations must not verify or persist
+		// against it.
 		s.mu.Lock()
-		cur := s.agents[reg.AgentID]
-		if cur != nil {
-			if cur.status != StatusFailed {
+		existing := s.agents[reg.AgentID]
+		var existingStatus string
+		var existingDone chan struct{}
+		if existing != nil {
+			existingStatus = existing.status
+			existingDone = existing.done
+		}
+		s.mu.Unlock()
+		if existing != nil {
+			if existingStatus != StatusFailed {
+				return RegisterResponse{OK: false, Reason: "agent already registered"}, false
+			}
+			if existingDone != nil {
+				select {
+				case <-existingDone:
+				case <-ctx.Done():
+					return RegisterResponse{OK: false, Reason: "supervisor shutting down"}, false
+				}
+			}
+			s.lifecycleMu.Lock()
+			s.mu.Lock()
+			cur := s.agents[reg.AgentID]
+			if cur != nil {
+				if cur.status != StatusFailed {
+					s.mu.Unlock()
+					s.lifecycleMu.Unlock()
+					return RegisterResponse{OK: false, Reason: "agent already registered"}, false
+				}
+				oldLayout := cur.layout
+				delete(s.agents, reg.AgentID)
+				s.mu.Unlock()
+				s.removeAgentDirPreservingRosterHistory(reg.AgentID, oldLayout)
+				s.lifecycleMu.Unlock()
+			} else {
 				s.mu.Unlock()
 				s.lifecycleMu.Unlock()
-				return RegisterResponse{OK: false, Reason: "agent already registered"}
 			}
-			oldLayout := cur.layout
-			delete(s.agents, reg.AgentID)
-			s.mu.Unlock()
-			_ = os.RemoveAll(oldLayout.AgentDir)
-			s.lifecycleMu.Unlock()
-		} else {
-			s.mu.Unlock()
-			s.lifecycleMu.Unlock()
 		}
-	}
 
-	_ = os.Remove(layout.RetentionMarker)
-	st, err := s.initFreshState(reg, layout)
-	if err != nil {
-		return RegisterResponse{OK: false, Reason: err.Error()}
+		if rosterSelected {
+			if err := os.MkdirAll(layout.AgentDir, 0o700); err != nil {
+				s.logger.Warn("preparing roster history directory failed", "agent_id", reg.AgentID, "error", err)
+				return RegisterResponse{OK: false, Reason: "roster_unavailable"}, false
+			}
+			rcfg := rosterConfigForRegistration(reg, layout)
+			if err := s.checkRosterOwnership(rcfg); err != nil {
+				s.removeAgentDirPreservingRosterHistory(reg.AgentID, layout)
+				if errors.Is(err, policy.ErrRosterAgentNotOwned) {
+					return RegisterResponse{OK: false, Reason: "roster_agent_not_owned"}, false
+				}
+				return RegisterResponse{OK: false, Reason: "roster_unavailable"}, false
+			}
+			if listen, err := policy.RosterNodeListen(rcfg); err == nil {
+				rosterNodeListen = listen
+			}
+		}
+
+		_ = os.Remove(layout.RetentionMarker)
+		var err error
+		st, err = s.initFreshState(reg, layout)
+		if err != nil {
+			return RegisterResponse{OK: false, Reason: err.Error()}, false
+		}
+		s.mu.Lock()
+		runCtx := s.ctx
+		s.mu.Unlock()
+		if runCtx == nil {
+			runCtx = context.Background()
+		}
+		s.launch(runCtx, st)
+		return RegisterResponse{}, true
+	}(); !ok {
+		return resp
 	}
 	addr := st.reg.Listen
 	if rosterSelected && rosterNodeListen != "" && !sameListenAddress(addr, rosterNodeListen) {
 		s.logger.Warn("dynamic endpoint listen differs from the owned node roster listen; roster clients dial the roster address unless proxied",
 			"agent_id", reg.AgentID, "listen", addr, "roster_node_listen", rosterNodeListen)
 	}
-	s.mu.Lock()
-	runCtx := s.ctx
-	s.mu.Unlock()
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
-	s.launch(runCtx, st)
 
 	timeout := time.NewTimer(s.opts.ReadyTimeout)
 	defer timeout.Stop()
@@ -1189,6 +1429,13 @@ func rosterLevelMapInt(in map[string]int) map[string]policy.Level {
 		out[k] = policy.Level(v)
 	}
 	return out
+}
+
+func (s *Supervisor) checkRosterOwnership(cfg policy.RosterConfig) error {
+	if s.ownershipCheck != nil {
+		return s.ownershipCheck(cfg)
+	}
+	return policy.CheckRosterAgentOwnership(cfg)
 }
 
 func rosterConfigForRegistration(reg Registration, layout serve.Layout) policy.RosterConfig {
@@ -1257,7 +1504,7 @@ func (s *Supervisor) abortAgent(st *agentState) {
 		// Remove the runtime directory only if this abort still owns the
 		// same registration generation. A failed registration may already
 		// have been replaced by a newer generation at the same agent path.
-		_ = os.RemoveAll(st.layout.AgentDir)
+		s.removeAgentDirPreservingRosterHistory(st.reg.AgentID, st.layout)
 	}
 	s.lifecycleMu.Unlock()
 	s.closeReady(st, errors.New("registration aborted"))
@@ -1691,9 +1938,7 @@ func (s *Supervisor) retire(st *agentState) bool {
 		if pid > 0 && start != "" {
 			s.stopVerifiedEndpoint(pid, start)
 		}
-		if err := os.RemoveAll(st.layout.AgentDir); err != nil {
-			s.logger.Warn("removing static agent runtime state failed", "agent_id", agentID, "error", err)
-		}
+		s.removeAgentDirPreservingRosterHistory(agentID, st.layout)
 		if err := s.writeAgentFiles(st); err != nil {
 			s.logger.Error("preparing fresh static endpoint failed", "agent_id", agentID, "error", err)
 		}
@@ -1709,9 +1954,7 @@ func (s *Supervisor) retire(st *agentState) bool {
 	_ = os.Remove(st.layout.IdentityFile)
 	_ = os.Remove(st.layout.AdapterSocket)
 	_ = os.Remove(st.layout.StatusSocket)
-	if err := os.RemoveAll(st.layout.AgentDir); err != nil {
-		s.logger.Warn("removing retired agent runtime directory failed", "agent_id", agentID, "error", err)
-	}
+	s.removeAgentDirPreservingRosterHistory(agentID, st.layout)
 	s.lifecycleMu.Unlock()
 	s.logger.Info("retired endpoint after retention", "agent_id", agentID)
 	s.closeReady(st, errors.New("endpoint retired"))

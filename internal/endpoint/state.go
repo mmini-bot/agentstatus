@@ -1517,17 +1517,15 @@ func (s *Store) TryResetForReattach(oldPID int, oldStart string, newPID int, new
 // all sensitive and withheld state. Configured harness and host fields are
 // retained. Availability starts unknown until a fresh heartbeat arrives. It
 // refuses when the endpoint is already retired or past its retention deadline.
+// The retention deadline is evaluated against the store clock, not the process
+// start timestamp in at, so a future at cannot expire retention early.
 func (s *Store) ResetForReattach(pid int, start string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.retired {
 		return
 	}
-	now := s.now()
-	if at.After(now) {
-		now = at
-	}
-	if s.gone && s.retentionElapsedLocked(now) {
+	if s.gone && s.retentionElapsedLocked(s.now()) {
 		s.retired = true
 		return
 	}

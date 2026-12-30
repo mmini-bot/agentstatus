@@ -34,6 +34,12 @@ func serveSyntheticKey(t *testing.T, label string) (ed25519.PrivateKey, ed25519.
 
 func writeServeRosterFixture(t *testing.T, dir string, pins ...string) (rosterPath, anchorPath string, nodeCPriv ed25519.PrivateKey) {
 	t.Helper()
+	rosterPath, anchorPath, _, nodeCPriv = writeServeRosterFixtureWithCoord(t, dir, pins...)
+	return rosterPath, anchorPath, nodeCPriv
+}
+
+func writeServeRosterFixtureWithCoord(t *testing.T, dir string, pins ...string) (rosterPath, anchorPath string, coordPriv, nodeCPriv ed25519.PrivateKey) {
+	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	nb := now.Add(-24 * time.Hour)
 	na := now.Add(30 * 24 * time.Hour)
@@ -85,7 +91,7 @@ func writeServeRosterFixture(t *testing.T, dir string, pins ...string) (rosterPa
 	if err := os.WriteFile(anchorPath, anchorBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return rosterPath, anchorPath, nodeCPriv
+	return rosterPath, anchorPath, coordPriv, nodeCPriv
 }
 
 func TestServeRosterBackendRefusesNonLoopbackAndBadConfig(t *testing.T) {

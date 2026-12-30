@@ -862,6 +862,19 @@ func m7StartRosterSupervisor(t *testing.T, fx *m7RosterFixture) (*Supervisor, st
 	return s, controlPath
 }
 
+func m7RosterHistoryOnly(layout serve.Layout) bool {
+	entries, err := os.ReadDir(layout.AgentDir)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Name() != "roster-fork.json" && entry.Name() != "roster-fork.json.state" {
+			return false
+		}
+	}
+	return true
+}
+
 func TestM7G2_2DynamicOwnedAgentUsesRosterTLSSettings(t *testing.T) {
 	const agentID = "agent-m7-dyn"
 	fx := m7NewRosterFixture(t, []string{agentID})
@@ -961,7 +974,12 @@ func TestM7G2_3RegisterRosterOwnershipFailuresLeaveNoOrphan(t *testing.T) {
 			t.Fatalf("failed registration left index entry: %+v", e)
 		}
 		layout := serve.LayoutFor(s.opts.RuntimeDir, agentID)
-		if _, err := os.Stat(layout.AgentDir); !os.IsNotExist(err) {
+		if _, err := os.Stat(layout.AgentDir); err == nil {
+			if !m7RosterHistoryOnly(layout) {
+				entries, _ := os.ReadDir(layout.AgentDir)
+				t.Fatalf("failed registration left runtime files: %v", entries)
+			}
+		} else if !os.IsNotExist(err) {
 			t.Fatalf("failed registration left runtime dir: %v", err)
 		}
 	}
@@ -1110,7 +1128,7 @@ func TestM7G2_4RosterChangeFailsClosedAndRejectsNewRegister(t *testing.T) {
 	rejected := registerRequest(t, controlPath, RegisterRequest{
 		AgentID: agentID, AgentPID: child2.Process.Pid, AgentStart: start2,
 	})
-	if rejected.OK || rejected.Reason != "roster_agent_not_owned" {
+	if rejected.OK || rejected.Reason != "agent already registered" {
 		t.Fatalf("new register after reassignment = %+v", rejected)
 	}
 }
@@ -1578,19 +1596,45 @@ func TestM7G2_4RosterRetirementPreservesSequenceAndForkHistory(t *testing.T) {
 			if _, ok := s.Index()[agentID]; ok {
 				return false
 			}
-			_, err := os.Stat(layout.AgentDir)
-			return os.IsNotExist(err)
+			return m7RosterHistoryOnly(layout)
 		})
 	}
-	t.Run("sequence rollback after retirement and re-registration", func(t *testing.T) {
+	t.Run("older roster and revoked credential rejected after retirement and re-registration", func(t *testing.T) {
 		fx := m7NewRosterFixture(t, []string{agentID})
 		seq1, err := os.ReadFile(fx.rosterPath)
 		if err != nil {
 			t.Fatal(err)
 		}
+		seq2Roster, err := roster.ParseRoster(seq1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		now := time.Now().UTC().Truncate(time.Second)
-		fx.writeRoster(t, 2, now.Add(-23*time.Hour), now.Add(-24*time.Hour), now.Add(30*24*time.Hour),
-			m7Agents([]string{agentID}, "node-a"), nil)
+		seq2Roster.Seq = 2
+		seq2Roster.IssuedAt = now.Add(-23 * time.Hour)
+		kept := make([]roster.Credential, 0, len(seq2Roster.Credentials))
+		for _, c := range seq2Roster.Credentials {
+			if c.ID != "cred-read" {
+				kept = append(kept, c)
+			}
+		}
+		seq2Roster.Credentials = kept
+		seq2Roster.RevokedCredentials = append(seq2Roster.RevokedCredentials,
+			roster.RevokedCredential{ID: "cred-read", Seq: 2})
+		seq2Roster.Signatures = nil
+		roster.CanonicalizeRoster(seq2Roster)
+		if err := roster.SignRoster(seq2Roster, fx.coordPriv); err != nil {
+			t.Fatal(err)
+		}
+		seq2, err := roster.CanonicalRosterBytes(seq2Roster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fx.rosterPath, seq2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(fx.rosterPath, future, future)
 		s, controlPath := m7StartRosterSupervisor(t, fx)
 		child := startSleepChild(t)
 		start, _ := adapter.ProcessStartTime(child.Process.Pid)
@@ -1605,19 +1649,22 @@ func TestM7G2_4RosterRetirementPreservesSequenceAndForkHistory(t *testing.T) {
 		idx := s.Index()[agentID]
 		t.Cleanup(func() { killEndpointGroup(idx.PID) })
 		stateBase := serve.RosterStateFile(s.opts.RuntimeDir, agentID)
+		if stateBase != filepath.Join(layout.AgentDir, "roster-fork.json") {
+			t.Fatalf("roster state path = %s, want per-agent legacy path", stateBase)
+		}
 		if _, err := os.Stat(stateBase + ".state"); err != nil {
-			t.Fatalf("durable accepted roster state missing: %v", err)
+			t.Fatalf("per-agent accepted roster state missing: %v", err)
 		}
 		_ = child.Process.Kill()
 		_, _ = child.Process.Wait()
 		waitRetired(t, s, layout)
 		if _, err := os.Stat(stateBase + ".state"); err != nil {
-			t.Fatalf("retirement removed durable roster state: %v", err)
+			t.Fatalf("retirement removed roster state: %v", err)
 		}
 		if err := os.WriteFile(fx.rosterPath, seq1, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		future := time.Now().Add(2 * time.Second)
+		future = time.Now().Add(2 * time.Second)
 		_ = os.Chtimes(fx.rosterPath, future, future)
 		child2 := startSleepChild(t)
 		start2, _ := adapter.ProcessStartTime(child2.Process.Pid)
@@ -1628,8 +1675,43 @@ func TestM7G2_4RosterRetirementPreservesSequenceAndForkHistory(t *testing.T) {
 		if rejected.OK || rejected.Reason != "roster_unavailable" {
 			t.Fatalf("rollback registration after retirement = %+v, want roster_unavailable", rejected)
 		}
-		if _, err := os.Stat(layout.AgentDir); !os.IsNotExist(err) {
-			t.Fatalf("rejected rollback registration left runtime dir: %v", err)
+		if !m7RosterHistoryOnly(layout) {
+			t.Fatal("rejected rollback registration disturbed preserved roster history")
+		}
+
+		// Re-register with the newest roster, then roll the file back to seq1.
+		// The revoked credential must still be rejected by the new endpoint.
+		if err := os.WriteFile(fx.rosterPath, seq2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future = time.Now().Add(4 * time.Second)
+		_ = os.Chtimes(fx.rosterPath, future, future)
+		child3 := startSleepChild(t)
+		start3, _ := adapter.ProcessStartTime(child3.Process.Pid)
+		reregistered := registerRequest(t, controlPath, RegisterRequest{
+			AgentID: agentID, AgentPID: child3.Process.Pid, AgentStart: start3,
+			Retention: serve.Duration(time.Hour),
+		})
+		if !reregistered.OK {
+			t.Fatalf("re-registration with current roster = %+v", reregistered)
+		}
+		idx2 := s.Index()[agentID]
+		t.Cleanup(func() { killEndpointGroup(idx2.PID) })
+		if err := os.WriteFile(fx.rosterPath, seq1, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future = time.Now().Add(6 * time.Second)
+		_ = os.Chtimes(fx.rosterPath, future, future)
+		tlsCfg, err := pinning.BuildTLSConfig([]string{fx.pin}, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+		sg := fx.signer("node-c", fx.nodeCPriv, "cred-read", agentID+"@node-a.example.net")
+		initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"m7-roster-history","version":"1"}}}`
+		httpResp, body := sg.request(t, client, http.MethodPost, reregistered.URL, initBody, "")
+		if httpResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("revoked credential after re-registration: status=%d body=%s", httpResp.StatusCode, body)
 		}
 	})
 
@@ -1694,7 +1776,13 @@ func TestM7G2_4RosterRetirementPreservesSequenceAndForkHistory(t *testing.T) {
 			Retention: serve.Duration(time.Hour),
 		})
 		if rejected.OK || rejected.Reason != "roster_unavailable" {
-			t.Fatalf("re-registration with durable fork state = %+v, want roster_unavailable", rejected)
+			t.Fatalf("re-registration with preserved fork state = %+v, want roster_unavailable", rejected)
+		}
+		if !m7RosterHistoryOnly(layout) {
+			t.Fatal("rejected fork registration disturbed preserved roster history")
+		}
+		if _, err := os.Stat(forkPath); err != nil {
+			t.Fatalf("rejected fork registration removed fork state: %v", err)
 		}
 	})
 }
@@ -1829,4 +1917,500 @@ func TestM7G2_1EmptyMapOverridesSurviveSerializationAndRestart(t *testing.T) {
 		t.Fatalf("restart empty scope map was not effective: status=%d code=%q body=%s",
 			resp.StatusCode, resp.Header.Get("AgentStatus-Error"), body)
 	}
+}
+
+func TestM7G1_4SupervisorRecoversStaticRegistrationAfterTransientBindFailure(t *testing.T) {
+	const agentID = "agent-m7-transient-bind"
+	configDir := t.TempDir()
+	runtimeDir := shortRuntimeDir(t)
+	port := freePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	writeStaticConfig(t, configDir, map[string]any{
+		"agent_id":  agentID,
+		"harness":   "generic-wrapper",
+		"listen":    addr,
+		"retention": "1h",
+	})
+	opts := Options{
+		ConfigDir:        configDir,
+		RuntimeDir:       runtimeDir,
+		ServeBinary:      supTestBin,
+		BackoffBase:      50 * time.Millisecond,
+		BackoffMax:       200 * time.Millisecond,
+		FailureWindow:    5 * time.Second,
+		FailureThreshold: 10,
+		ReadyTimeout:     4 * time.Second,
+	}
+	s1, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1 := startSupervisor(t, s1)
+	waitUntil(t, 5*time.Second, "initial static endpoint running", func() bool {
+		e, ok := s1.Index()[agentID]
+		return ok && e.Status == StatusRunning && e.Address == addr && e.PID > 0
+	})
+	layout := serve.LayoutFor(runtimeDir, agentID)
+	oldPID, oldStart := readPIDFiles(layout.PidFile, layout.PidStartFile)
+	t.Cleanup(func() { killEndpointGroup(oldPID) })
+	h1.stop()
+	killEndpointGroup(oldPID)
+	waitUntil(t, 3*time.Second, "old endpoint process dead", func() bool {
+		return !adapter.ProcessAlive(oldPID, oldStart)
+	})
+
+	var blocker net.Listener
+	waitUntil(t, 3*time.Second, "hold persisted listen address", func() bool {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return false
+		}
+		blocker = ln
+		return true
+	})
+	t.Cleanup(func() {
+		if blocker != nil {
+			_ = blocker.Close()
+		}
+	})
+
+	s2, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startSupervisor(t, s2)
+	// Let recovery encounter the transient bind failure across retries while
+	// the persisted address is held by the blocker.
+	time.Sleep(250 * time.Millisecond)
+	if e, ok := s2.Index()[agentID]; ok && e.Status == StatusRunning {
+		t.Fatalf("endpoint started while persisted listen address was blocked: %+v", e)
+	}
+	_ = blocker.Close()
+	blocker = nil
+	waitUntil(t, 5*time.Second, "static registration recovered on same listen", func() bool {
+		e, ok := s2.Index()[agentID]
+		return ok && e.Status == StatusRunning && e.PID > 0 &&
+			e.Address == addr && e.Listen == addr && e.URL == "http://"+addr+"/mcp"
+	})
+	idx := s2.Index()[agentID]
+	newPID, newStart := readPIDFiles(layout.PidFile, layout.PidStartFile)
+	if newPID != idx.PID || !adapter.ProcessAlive(newPID, newStart) {
+		t.Fatalf("recovered endpoint invalid: new=(%d,%s) idx=%+v", newPID, newStart, idx)
+	}
+	t.Cleanup(func() { killEndpointGroup(newPID) })
+	identity, err := serve.ReadIdentityFile(layout)
+	if err != nil {
+		t.Fatalf("read recovered identity: %v", err)
+	}
+	if identity.Address != addr || identity.PID != newPID {
+		t.Fatalf("recovered identity = %+v, want address %s pid %d", identity, addr, newPID)
+	}
+}
+
+func TestM7G1_5PendingRecoveryReservesAgentIDAndListenAddress(t *testing.T) {
+	const agentID = "agent-m7-pending-reserve"
+	configDir := t.TempDir()
+	runtimeDir := shortRuntimeDir(t)
+	port := freePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	writeStaticConfig(t, configDir, map[string]any{
+		"agent_id":  agentID,
+		"harness":   "generic-wrapper",
+		"listen":    addr,
+		"retention": "1h",
+	})
+	blocker, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+
+	opts := Options{
+		ConfigDir:        configDir,
+		RuntimeDir:       runtimeDir,
+		ServeBinary:      supTestBin,
+		BackoffBase:      time.Second,
+		BackoffMax:       time.Second,
+		FailureWindow:    5 * time.Second,
+		FailureThreshold: 10,
+		ReadyTimeout:     4 * time.Second,
+	}
+	s, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startSupervisor(t, s)
+	waitUntil(t, 3*time.Second, "pending recovery reservation", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		p, ok := s.pending[agentID]
+		return ok && p.listen == addr
+	})
+	controlPath := waitControlSocket(t, runtimeDir)
+	child := startSleepChild(t)
+	start, _ := adapter.ProcessStartTime(child.Process.Pid)
+
+	sameID := registerRequest(t, controlPath, RegisterRequest{
+		AgentID: agentID, AgentPID: child.Process.Pid, AgentStart: start,
+		Retention: serve.Duration(time.Hour),
+	})
+	if sameID.OK || !strings.Contains(sameID.Reason, "already registered") {
+		t.Fatalf("registration during pending recovery = %+v, want refusal", sameID)
+	}
+
+	if err := blocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	const otherID = "agent-m7-pending-other"
+	sameListen := registerRequest(t, controlPath, RegisterRequest{
+		AgentID: otherID, AgentPID: child.Process.Pid, AgentStart: start,
+		Listen: addr, Retention: serve.Duration(time.Hour),
+	})
+	if sameListen.OK || !strings.Contains(sameListen.Reason, "already reserved") {
+		t.Fatalf("registration claiming pending listen = %+v, want refusal", sameListen)
+	}
+	if _, ok := s.Index()[otherID]; ok {
+		t.Fatalf("conflicting registration %s appeared in index", otherID)
+	}
+
+	waitUntil(t, 6*time.Second, "pending static registration recovered on reserved address", func() bool {
+		e, ok := s.Index()[agentID]
+		return ok && e.Status == StatusRunning && e.PID > 0 && e.Address == addr
+	})
+	pid, _ := readPIDFiles(serve.LayoutFor(runtimeDir, agentID).PidFile,
+		serve.LayoutFor(runtimeDir, agentID).PidStartFile)
+	t.Cleanup(func() { killEndpointGroup(pid) })
+	if pid <= 0 {
+		t.Fatal("recovered endpoint has no pid file")
+	}
+}
+
+func TestM7G1_5PendingRecoveryReleasesReservationOnCancel(t *testing.T) {
+	const agentID = "agent-m7-pending-cancel"
+	configDir := t.TempDir()
+	runtimeDir := shortRuntimeDir(t)
+	port := freePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	writeStaticConfig(t, configDir, map[string]any{
+		"agent_id":  agentID,
+		"harness":   "generic-wrapper",
+		"listen":    addr,
+		"retention": "1h",
+	})
+	blocker, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	s, err := New(Options{
+		ConfigDir:   configDir,
+		RuntimeDir:  runtimeDir,
+		ServeBinary: supTestBin,
+		BackoffBase: time.Hour,
+		BackoffMax:  time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.loadAndAdopt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	_, reserved := s.pending[agentID]
+	s.mu.Unlock()
+	if !reserved {
+		t.Fatal("pending recovery did not reserve agent ID and listen address")
+	}
+	cancel()
+	waitUntil(t, 3*time.Second, "pending recovery reservation released on cancel", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_, ok := s.pending[agentID]
+		return !ok
+	})
+}
+
+func m7AcceptedSeq(t *testing.T, path string) int64 {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read accepted roster state %s: %v", path, err)
+	}
+	var st struct {
+		Version int    `json:"version"`
+		Current []byte `json:"current_roster"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil || st.Version != 1 {
+		t.Fatalf("parse accepted roster state %s: st=%+v err=%v", path, st, err)
+	}
+	snap, err := roster.SnapshotFromBytes(st.Current)
+	if err != nil {
+		t.Fatalf("parse accepted roster %s: %v", path, err)
+	}
+	return snap.Seq()
+}
+
+func TestM7RosterCleanupPreservesHistoryAndDeletesRest(t *testing.T) {
+	t.Run("fresh generation cleanup", func(t *testing.T) {
+		const agentID = "agent-m7-cleanup"
+		layout := serve.LayoutFor(shortRuntimeDir(t), agentID)
+		if err := os.MkdirAll(filepath.Join(layout.AgentDir, "nested"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		historyBase := serve.RosterStateFile(layout.RuntimeDir, agentID)
+		if historyBase != filepath.Join(layout.AgentDir, "roster-fork.json") {
+			t.Fatalf("roster history base = %s, want per-agent legacy path", historyBase)
+		}
+		const forkHistory = "fork-history"
+		const acceptedHistory = "accepted-history"
+		files := map[string]string{
+			historyBase:             forkHistory,
+			historyBase + ".state":  acceptedHistory,
+			layout.ConfigFile:       "config",
+			layout.RegistrationFile: "registration",
+			layout.StateFile:        "state",
+			layout.RetentionMarker:  "expired",
+			layout.IdentityFile:     "identity",
+			layout.PidFile:          "123",
+			layout.PidStartFile:     "start",
+			layout.AdapterSocket:    "adapter",
+			layout.StatusSocket:     "status",
+			layout.EndpointLogFile:  "log",
+			filepath.Join(layout.AgentDir, "roster-backend"): "roster",
+			filepath.Join(layout.AgentDir, "stray"):          "stray",
+			filepath.Join(layout.AgentDir, "nested", "file"): "nested",
+		}
+		for path, content := range files {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cleanupEndpointDirForRestart(layout)
+		for path, want := range map[string]string{
+			historyBase:            forkHistory,
+			historyBase + ".state": acceptedHistory,
+		} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("roster history %s missing after cleanup: %v", path, err)
+			}
+			if string(data) != want {
+				t.Fatalf("roster history %s = %q, want %q", path, data, want)
+			}
+		}
+		entries, err := os.ReadDir(layout.AgentDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("agent dir entries after cleanup = %v, want only roster history files", entries)
+		}
+		for _, entry := range entries {
+			if entry.Name() != "roster-fork.json" && entry.Name() != "roster-fork.json.state" {
+				t.Fatalf("cleanup left unexpected entry %s", entry.Name())
+			}
+		}
+	})
+
+	t.Run("no roster history removes directory", func(t *testing.T) {
+		layout := serve.LayoutFor(shortRuntimeDir(t), "agent-m7-cleanup-empty")
+		if err := os.MkdirAll(layout.AgentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{layout.ConfigFile, layout.StateFile} {
+			if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cleanupEndpointDirForRestart(layout)
+		if _, err := os.Stat(layout.AgentDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("empty agent dir survived cleanup: %v", err)
+		}
+	})
+
+	t.Run("retirement cleanup via persisted marker", func(t *testing.T) {
+		const agentID = "agent-m7-retired-history"
+		runtimeDir := shortRuntimeDir(t)
+		layout := serve.LayoutFor(runtimeDir, agentID)
+		if err := os.MkdirAll(layout.AgentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSONAtomic(layout.RegistrationFile, Registration{
+			AgentID:   agentID,
+			Harness:   "generic-wrapper",
+			Retention: serve.Duration(time.Hour),
+			Dynamic:   true,
+			CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		historyBase := serve.RosterStateFile(runtimeDir, agentID)
+		const forkData = `{"version":1,"fork_seq":7}`
+		const acceptedData = `{"version":1,"current_roster":"kept"}`
+		extra := map[string]string{
+			layout.RetentionMarker:                  "expired\n",
+			layout.ConfigFile:                       "config",
+			layout.StateFile:                        "state",
+			layout.PidFile:                          "123",
+			layout.AdapterSocket:                    "adapter",
+			filepath.Join(layout.AgentDir, "stray"): "stray",
+			historyBase:                             forkData,
+			historyBase + ".state":                  acceptedData,
+		}
+		for path, content := range extra {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		s, err := New(Options{
+			ConfigDir:    t.TempDir(),
+			RuntimeDir:   runtimeDir,
+			ServeBinary:  supTestBin,
+			BackoffBase:  50 * time.Millisecond,
+			BackoffMax:   200 * time.Millisecond,
+			ReadyTimeout: 2 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		startSupervisor(t, s)
+		waitUntil(t, 3*time.Second, "retired dynamic agent cleanup", func() bool {
+			return m7RosterHistoryOnly(layout)
+		})
+		for path, want := range map[string]string{
+			historyBase:            forkData,
+			historyBase + ".state": acceptedData,
+		} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("roster history %s missing after retirement cleanup: %v", path, err)
+			}
+			if string(data) != want {
+				t.Fatalf("roster history %s = %q, want %q", path, data, want)
+			}
+		}
+	})
+}
+
+func TestM7FreshEndpointGenerationPreservesRosterState(t *testing.T) {
+	const agentID = "agent-m7-fresh-roster"
+	fx := m7NewRosterFixture(t, []string{agentID})
+	seq1, err := os.ReadFile(fx.rosterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configDir := t.TempDir()
+	writeStaticConfig(t, configDir, map[string]any{
+		"agent_id":  agentID,
+		"harness":   "generic-wrapper",
+		"retention": "1h",
+	})
+	_, opts := m7RosterSupervisor(t, fx)
+	opts.ConfigDir = configDir
+	s1, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1 := startSupervisor(t, s1)
+	waitUntil(t, 8*time.Second, "initial roster endpoint running", func() bool {
+		e, ok := s1.Index()[agentID]
+		return ok && e.Status == StatusRunning && e.PID > 0 && e.Address != ""
+	})
+	layout := serve.LayoutFor(opts.RuntimeDir, agentID)
+	oldPID, oldStart := readPIDFiles(layout.PidFile, layout.PidStartFile)
+	t.Cleanup(func() { killEndpointGroup(oldPID) })
+	historyBase := serve.RosterStateFile(opts.RuntimeDir, agentID)
+	waitUntil(t, 4*time.Second, "initial accepted roster state", func() bool {
+		_, err := os.Stat(historyBase + ".state")
+		return err == nil
+	})
+
+	seq2Roster, err := roster.ParseRoster(seq1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	seq2Roster.Seq = 2
+	seq2Roster.IssuedAt = now.Add(-23 * time.Hour)
+	kept := make([]roster.Credential, 0, len(seq2Roster.Credentials))
+	for _, c := range seq2Roster.Credentials {
+		if c.ID != "cred-read" {
+			kept = append(kept, c)
+		}
+	}
+	seq2Roster.Credentials = kept
+	seq2Roster.RevokedCredentials = append(seq2Roster.RevokedCredentials,
+		roster.RevokedCredential{ID: "cred-read", Seq: 2})
+	seq2Roster.Signatures = nil
+	roster.CanonicalizeRoster(seq2Roster)
+	if err := roster.SignRoster(seq2Roster, fx.coordPriv); err != nil {
+		t.Fatal(err)
+	}
+	seq2, err := roster.CanonicalRosterBytes(seq2Roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fx.rosterPath, seq2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(fx.rosterPath, future, future)
+
+	tlsCfg, err := pinning.BuildTLSConfig([]string{fx.pin}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	sg := fx.signer("node-c", fx.nodeCPriv, "cred-read", agentID+"@node-a.example.net")
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"m7-fresh-roster","version":"1"}}}`
+	resp, body := sg.request(t, client, http.MethodPost,
+		"https://"+s1.Index()[agentID].Address+"/mcp", initBody, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked credential on initial endpoint: status=%d body=%s", resp.StatusCode, body)
+	}
+	waitUntil(t, 4*time.Second, "seq2 roster state persisted", func() bool {
+		return m7AcceptedSeq(t, historyBase+".state") == 2
+	})
+
+	h1.stop()
+	killEndpointGroup(oldPID)
+	waitUntil(t, 3*time.Second, "old endpoint process dead", func() bool {
+		return !adapter.ProcessAlive(oldPID, oldStart)
+	})
+	if err := os.WriteFile(layout.RetentionMarker, []byte("expired\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := startSupervisor(t, s2)
+	waitUntil(t, 8*time.Second, "fresh endpoint generation running", func() bool {
+		e, ok := s2.Index()[agentID]
+		return ok && e.Status == StatusRunning && e.PID > 0 && e.PID != oldPID
+	})
+	newPID := s2.Index()[agentID].PID
+	t.Cleanup(func() { killEndpointGroup(newPID) })
+	if got := m7AcceptedSeq(t, historyBase+".state"); got != 2 {
+		t.Fatalf("fresh generation accepted roster seq = %d, want 2", got)
+	}
+
+	if err := os.WriteFile(fx.rosterPath, seq1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future = time.Now().Add(4 * time.Second)
+	_ = os.Chtimes(fx.rosterPath, future, future)
+	resp, body = sg.request(t, client, http.MethodPost,
+		"https://"+s2.Index()[agentID].Address+"/mcp",
+		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"m7-fresh-rollback","version":"1"}}}`, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("rolled-back roster accepted by fresh generation: status=%d body=%s", resp.StatusCode, body)
+	}
+	if got := m7AcceptedSeq(t, historyBase+".state"); got != 2 {
+		t.Fatalf("fresh generation lost accepted roster seq: got %d, want 2", got)
+	}
+	h2.stop()
 }

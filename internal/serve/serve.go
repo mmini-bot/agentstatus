@@ -112,9 +112,6 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		return nil, err
 	}
 	_ = os.Chmod(layout.AgentDir, 0o700)
-	if err := os.MkdirAll(filepath.Dir(RosterStateFile(cfg.RuntimeDir, cfg.AgentID)), 0o700); err != nil {
-		return nil, err
-	}
 	lockFile, err := acquireFileLock(layout.LockFile)
 	if err != nil {
 		return nil, fmt.Errorf("endpoint %s is already running: %w", cfg.AgentID, err)

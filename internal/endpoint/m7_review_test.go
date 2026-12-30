@@ -87,3 +87,49 @@ func TestM7ExpiryTickAfterReattachDoesNotRetireNewIncarnation(t *testing.T) {
 		t.Fatal("re-attached endpoint is gone")
 	}
 }
+
+func TestM7ResetForReattachUsesStoreClockNotFutureAt(t *testing.T) {
+	fixed := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+	clock := fixed
+	store := NewStore(Config{
+		AgentID: "agent-m7-reset-clock", AdapterTracking: true, Retention: time.Second,
+		Now: func() time.Time { return clock },
+	})
+	store.SetProcess(111, "old-start", fixed)
+	store.MarkGone(fixed, nil, nil)
+	// The store clock is still well before the deadline, while the new
+	// process start timestamp is far in the future. The future at must not
+	// expire retention early.
+	clock = fixed.Add(100 * time.Millisecond)
+	store.ResetForReattach(222, "new-start", fixed.Add(time.Hour))
+	if gone, _ := store.IsGone(); gone {
+		t.Fatal("future at expired retention early and left endpoint gone")
+	}
+	if pid, start := store.ProcessIdentity(); pid != 222 || start != "new-start" {
+		t.Fatalf("identity after reattach = %d/%q, want 222/new-start", pid, start)
+	}
+	if store.RetentionExpired() {
+		t.Fatal("reattached endpoint reports retention expired")
+	}
+
+	// At the real deadline the store clock still refuses re-attach even when
+	// at is earlier or later.
+	store2 := NewStore(Config{
+		AgentID: "agent-m7-reset-deadline", AdapterTracking: true, Retention: time.Second,
+		Now: func() time.Time { return clock },
+	})
+	clock = fixed
+	store2.SetProcess(111, "old-start", fixed)
+	store2.MarkGone(fixed, nil, nil)
+	clock = fixed.Add(time.Second)
+	store2.ResetForReattach(222, "new-start", fixed.Add(time.Millisecond))
+	if gone, _ := store2.IsGone(); !gone {
+		t.Fatal("reattach at retention deadline left endpoint not gone")
+	}
+	if pid, start := store2.ProcessIdentity(); pid != 111 || start != "old-start" {
+		t.Fatalf("expired reattach changed identity to %d/%q", pid, start)
+	}
+	if !store2.RetentionExpired() {
+		t.Fatal("expired reattach did not mark retention retired")
+	}
+}
