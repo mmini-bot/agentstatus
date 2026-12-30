@@ -1,0 +1,28 @@
+ARCH-552-v1.0.2-3fb9696 test evidence (maintainer: mmini, 2026-12-30 UTC)
+
+Base:  4e508f495a4d23de4e63c7ac63c70cd1c7424610
+Head:  3fb969692ef84b0625d7842c97054e25d5513de7
+
+Local (macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor, GOPROXY=off):
+  gofmt -l .            -> empty
+  go vet ./...          -> clean
+  CGO_ENABLED=0 go build ./... -> ok
+  go test -count=1 ./... -> ok (all packages; one known macOS-only timing flake
+                          in internal/adapter, passes on re-run)
+  go test -race -count=5 ./internal/notifier -> ok
+
+GitHub CI on 3fb969692ef84b0625d7842c97054e25d5513de7 (run 52669832735):
+  test        success
+  race        success
+  shim-python success
+  fuzz        success
+
+New tests in this change:
+  internal/adapter/m7_test.go, m7_linux_test.go, m7_other_test.go
+  internal/endpoint/m7_review_test.go
+  internal/serve/m7_test.go
+  internal/supervisor/m7_test.go
+
+Independent automated review: 5 rounds, final PASS
+  (round 1: 8 blockers; round 2: 5 fixed, 3 open; round 3: 2 fixed, 1 open;
+   round 4: inventory test lexical scope; round 5: PASS).
