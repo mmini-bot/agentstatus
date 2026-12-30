@@ -105,6 +105,12 @@ func (h *harness) snapshot() []deliveryRecord {
 	return append([]deliveryRecord(nil), h.records...)
 }
 
+func (h *harness) closedCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.closed)
+}
+
 func (h *harness) sync() {
 	h.t.Helper()
 	if err := h.n.Sync(context.Background()); err != nil {
@@ -496,8 +502,8 @@ func TestResubscribeDuringClosingGraceRejected(t *testing.T) {
 	}
 	h.clock.Advance(5 * time.Second)
 	h.sync()
-	if len(h.closed) != 1 {
-		t.Fatalf("closed events = %d, want 1", len(h.closed))
+	if got := h.closedCount(); got != 1 {
+		t.Fatalf("closed events = %d, want 1", got)
 	}
 	if _, err := h.n.Subscribe(ctx, "s1", Binding{Principal: "p1"}, 2, time.Time{}); err != ErrSessionClosing {
 		t.Fatalf("resubscribe during grace err = %v, want ErrSessionClosing", err)
