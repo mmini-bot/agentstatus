@@ -1,0 +1,29 @@
+ARCH-552-v1.0.2-d6ae5ae test evidence (maintainer: mmini, 2026-12-30 UTC)
+
+Base:  4e508f495a4d23de4e63c7ac63c70cd1c7424610
+Previous reviewed head: 3fb969692ef84b0625d7842c97054e25d5513de7
+Head:  d6ae5aec05eb312f7dd961236f89ca8e43401995
+
+Local (macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor, GOPROXY=off):
+  gofmt -l .            -> empty
+  go vet ./...          -> clean
+  CGO_ENABLED=0 go build ./... -> ok
+  go test ./...         -> ok (all packages)
+
+GitHub CI on d6ae5aec05eb312f7dd961236f89ca8e43401995 (run 52687073634):
+  test        success
+  race        success
+  shim-python success
+  fuzz        success
+
+New tests in the delta 3fb9696..d6ae5ae:
+  internal/supervisor/m7_test.go (recovery retry, live adoption, history
+    preservation after retirement/re-registration, per-agent lock isolation,
+    duplicate registration, stalled verification isolation)
+  internal/supervisor/m7_round9_test.go, m7_round10_test.go, m7_round11_test.go
+  internal/policy/rosterfile_test.go, roster_round12_test.go
+  internal/serve/m7_test.go, internal/endpoint/m7_review_test.go
+
+Internal automated review of the delta: 13 rounds; final round PASS
+(round 1: 8 blockers; rounds 2-13 narrowed recovery/retention/locking/I/O
+bounds to none; new blockers were limited to the narrow areas under review).
