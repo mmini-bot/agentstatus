@@ -7,7 +7,8 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
-## M7: two-node pilot gaps
+## 1.0.2
+
 
 - Elastic static re-attach: static registrations omitting both `agent_pid` and
   `agent_start` derive `reattach_on_gone` (`serve` JSON `reattach_on_gone`,
@@ -34,6 +35,14 @@ changes require a new schema version (see `docs/schema-v1.md` and
   before spawn; later roster changes make endpoints fail closed with
   `bad_audience`. Documented the dynamic ownership limitation and roster listen
   warning in the README.
+
+
+Review follow-up also in 1.0.2: supervisor recovery retries a transient bind
+failure on the same address with bounded backoff (reserving the agent id and
+listen address while pending); roster verification history stays at its
+original per-agent path and is preserved by every cleanup path; registration is
+serialized per agent id; roster file reads and metadata probes use a bounded
+four-slot pool with a two-second deadline and fail closed on saturation.
 
 ## M6 part 1: schema freeze and fuzzing
 

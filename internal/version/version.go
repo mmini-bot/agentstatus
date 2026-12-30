@@ -4,4 +4,4 @@ package version
 
 // Version is the agentstatus version reported in MCP server info and in the
 // runtime block of the status snapshot.
-const Version = "1.0.1"
+const Version = "1.0.2"
