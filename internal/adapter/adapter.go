@@ -65,6 +65,9 @@ type Config struct {
 	Harness        string
 	HarnessVersion string
 	OnStart        func(pid int)
+	// OnStartProcess receives the retained os.Process for the started child so
+	// callers can signal it without reopening a numeric PID.
+	OnStartProcess func(process *os.Process)
 	OnReady        func()
 }
 
@@ -230,6 +233,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if cfg.OnStart != nil {
 		cfg.OnStart(pid)
 	}
+	if cfg.OnStartProcess != nil {
+		cfg.OnStartProcess(cmd.Process)
+	}
 
 	var drainWG sync.WaitGroup
 	drainWG.Add(2)
@@ -246,7 +252,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 
 	if err := reporter.SetProcess(pid, startTime, startedAt); err != nil {
-		_ = SignalGroup(pid, syscall.SIGKILL)
+		_ = SignalProcessHandle(cmd.Process, syscall.SIGKILL)
 		_, _ = cmd.Process.Wait()
 		closeAll()
 		_ = stdoutR.Close()
@@ -316,7 +322,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 				}
 			}
 		}
-		_ = SignalGroup(pid, sig)
+		_ = SignalProcessHandle(cmd.Process, sig)
 		killTimer = time.NewTimer(cfg.KillAfter)
 		killCh = killTimer.C
 	}
@@ -337,7 +343,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 			requestShutdown()
 			ctxDone = nil
 		case <-killCh:
-			_ = SignalGroup(pid, syscall.SIGKILL)
+			_ = SignalProcessHandle(cmd.Process, syscall.SIGKILL)
 			killCh = nil
 		case at := <-heartbeatTicker.C:
 			sample := sampleProcess(pid, startTime)

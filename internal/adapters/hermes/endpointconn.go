@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 type endpointConn struct {
@@ -50,6 +51,12 @@ func dialEndpoint(socket string, hello *adapter.Hello, timeout time.Duration) (*
 	conn, err := net.DialTimeout("unix", socket, timeout)
 	if err != nil {
 		return nil, nil, err
+	}
+	if socketauth.Enabled() {
+		if err := socketauth.AuthenticateClient(conn, socket); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
 	}
 	ec := &endpointConn{
 		conn:    conn,

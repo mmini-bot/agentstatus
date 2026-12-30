@@ -247,7 +247,7 @@ func Run(ctx context.Context, cfg Config) (*adapter.Result, error) {
 	if cfg.Register != nil {
 		sock, rerr := cfg.Register(child.pid, child.startToken)
 		if rerr != nil {
-			_ = adapter.SignalGroup(child.pid, syscall.SIGKILL)
+			_ = adapter.SignalProcessHandle(child.cmd.Process, syscall.SIGKILL)
 			select {
 			case <-child.waitCh:
 			case <-time.After(2 * time.Second):
@@ -295,12 +295,12 @@ func Run(ctx context.Context, cfg Config) (*adapter.Result, error) {
 						}
 					}
 				}
-				_ = adapter.SignalGroup(child.pid, sig)
+				_ = adapter.SignalProcessHandle(child.cmd.Process, sig)
 				killTimer = time.NewTimer(cfg.KillAfter)
 				killCh = killTimer.C
 			}
 		case <-killCh:
-			_ = adapter.SignalGroup(child.pid, syscall.SIGKILL)
+			_ = adapter.SignalProcessHandle(child.cmd.Process, syscall.SIGKILL)
 			killCh = nil
 		case waitErr = <-child.waitCh:
 			exited = true

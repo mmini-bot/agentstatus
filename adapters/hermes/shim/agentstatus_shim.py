@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import socket
+import sys
 import threading
 import time
 
@@ -126,6 +127,18 @@ def _connect_nonblocking(path):
             except Exception:
                 pass
             return None
+        if sys.platform == "win32":
+            # Windows sockets authenticate with the per-socket token file.
+            with open(path + ".token", "rb") as f:
+                token = f.read().strip()
+            if not token:
+                s.close()
+                return None
+            s.setblocking(True)
+            s.settimeout(1.0)
+            s.sendall(token + b"\n")
+            s.settimeout(None)
+            s.setblocking(False)
         return s
     except Exception:
         if s is not None:

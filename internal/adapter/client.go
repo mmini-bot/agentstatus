@@ -10,6 +10,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 // DefaultClientDialTimeout bounds connecting to and talking with an adapter
@@ -91,6 +93,12 @@ func (c *Client) connectLocked() error {
 	conn, err := net.DialTimeout("unix", c.cfg.SocketPath, c.cfg.DialTimeout)
 	if err != nil {
 		return err
+	}
+	if socketauth.Enabled() {
+		if err := socketauth.AuthenticateClient(conn, c.cfg.SocketPath); err != nil {
+			_ = conn.Close()
+			return err
+		}
 	}
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)

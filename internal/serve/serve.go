@@ -475,7 +475,9 @@ func (e *Endpoint) startSockets() error {
 		s, err := startStatusServer(e.cfg.StatusSocket, e.store, e.logger, e.cfg.IsRosterBackend())
 		if err != nil {
 			if e.adapterSrv != nil {
-				_ = e.adapterSrv.Close()
+				if cerr := e.adapterSrv.Close(); cerr != nil {
+					return errors.Join(fmt.Errorf("status socket: %w", err), cerr)
+				}
 			}
 			return fmt.Errorf("status socket: %w", err)
 		}
@@ -532,10 +534,14 @@ func (e *Endpoint) closeListeners() {
 		cancel()
 	}
 	if e.adapterSrv != nil {
-		_ = e.adapterSrv.Close()
+		if err := e.adapterSrv.Close(); err != nil && e.logger != nil {
+			e.logger.Warn("closing adapter socket failed", "error", err)
+		}
 	}
 	if e.statusSrv != nil {
-		e.statusSrv.Close()
+		if err := e.statusSrv.Close(); err != nil && e.logger != nil {
+			e.logger.Warn("closing status socket failed", "error", err)
+		}
 	}
 }
 

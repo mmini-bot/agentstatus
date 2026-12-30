@@ -67,7 +67,10 @@ socket from `AGENTSTATUS_ADAPTER_SOCKET` if neither `--adapter-socket` nor
 
 The sidecar is the parent of the harness. It creates a private 0600 Unix
 socket, exports its path as `AGENTSTATUS_HERMES_EVENTS`, and tracks the child
-PID, start time and exit status with the generic wrapper helpers. The shim
+PID, start time and exit status with the generic wrapper helpers. On Windows
+the sidecar also writes a random token to the sibling `<socket>.token` file,
+and the shim presents that token as the first newline-terminated line of the
+event connection before any event (see the main README Windows runtime notes). The shim
 writes version-1 line-delimited JSON events (`shim_hello`, `session_start`,
 `turn_start`, `llm_start`, `llm_end`, `tool_start`, `tool_end`, `turn_end`,
 `session_end`) carrying only event names, tool/model names, harness/shim

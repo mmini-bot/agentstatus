@@ -20,6 +20,7 @@ import (
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
 	"github.com/mmini-bot/agentstatus/internal/mcpserver"
 	"github.com/mmini-bot/agentstatus/internal/policy"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 // statusServer serves read-only snapshots over a private local Unix socket for
@@ -28,8 +29,10 @@ import (
 type statusServer struct {
 	path          string
 	ln            *net.UnixListener
+	credential    *socketauth.ServerCredential
 	done          chan struct{}
 	closed        sync.Once
+	closeErr      error
 	logger        *slog.Logger
 	rosterBackend bool
 
@@ -53,33 +56,58 @@ func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger, 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	var credential *socketauth.ServerCredential
+	if socketauth.Enabled() {
+		var err error
+		credential, err = socketauth.NewServerCredential(path)
+		if err != nil {
+			return nil, err
+		}
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
+		if credential != nil {
+			if cerr := credential.Close(); cerr != nil {
+				return nil, errors.Join(err, fmt.Errorf("status socket: removing socket credential: %w", cerr))
+			}
+		}
 		return nil, err
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
+		if credential != nil {
+			if cerr := credential.Close(); cerr != nil {
+				return nil, errors.Join(err, fmt.Errorf("status socket: removing socket credential: %w", cerr))
+			}
+		}
 		return nil, err
 	}
 	s := &statusServer{
 		path:          path,
 		ln:            ln,
+		credential:    credential,
 		done:          make(chan struct{}),
 		logger:        logger,
 		rosterBackend: rosterBackend,
 		watchConns:    make(map[*net.UnixConn]struct{}),
 	}
-	go s.acceptLoop(store)
+	go s.acceptLoop(store, credential)
 	return s, nil
 }
 
-func (s *statusServer) acceptLoop(store *endpoint.Store) {
+func (s *statusServer) acceptLoop(store *endpoint.Store, credential *socketauth.ServerCredential) {
 	defer close(s.done)
 	for {
 		conn, err := s.ln.AcceptUnix()
 		if err != nil {
 			return
+		}
+		if socketauth.Enabled() {
+			if err := credential.AuthenticateConn(conn); err != nil {
+				_ = conn.Close()
+				continue
+			}
 		}
 		go s.handle(conn, store)
 	}
@@ -87,15 +115,17 @@ func (s *statusServer) acceptLoop(store *endpoint.Store) {
 
 func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 	defer conn.Close()
-	// Roster-backed endpoints never serve unauthenticated snapshots over the
-	// local status socket. Check on every connection so a restart cannot
-	// expose snapshots to an attachment from a previous static endpoint.
-	if s.rosterBackend {
-		return
-	}
-	peer, err := adapter.PeerCredentials(conn)
-	if err != nil || peer.UID != os.Getuid() {
-		return
+	if !socketauth.Enabled() {
+		// Roster-backed endpoints never serve unauthenticated snapshots over the
+		// local status socket. Check on every connection so a restart cannot
+		// expose snapshots to an attachment from a previous static endpoint.
+		if s.rosterBackend {
+			return
+		}
+		peer, err := adapter.PeerCredentials(conn)
+		if err != nil || !peer.SameUser() {
+			return
+		}
 	}
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	// Bound the read before allocating so a hostile peer cannot make the
@@ -110,6 +140,15 @@ func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 		return
 	}
 	request := strings.TrimSpace(line)
+	if socketauth.Enabled() {
+		if request == "pid" {
+			_, _ = fmt.Fprintf(conn, "%d\n", os.Getpid())
+			return
+		}
+		if s.rosterBackend {
+			return
+		}
+	}
 	if request == "watch" {
 		_ = conn.SetDeadline(time.Time{})
 		s.handleWatch(conn, store)
@@ -184,9 +223,9 @@ func (s *statusServer) handleWatch(conn *net.UnixConn, store *endpoint.Store) {
 	}
 }
 
-func (s *statusServer) Close() {
+func (s *statusServer) Close() error {
 	if s == nil {
-		return
+		return nil
 	}
 	s.closed.Do(func() {
 		_ = s.ln.Close()
@@ -197,7 +236,16 @@ func (s *statusServer) Close() {
 		}
 		s.watchMu.Unlock()
 		<-s.done
+		if s.credential != nil {
+			if err := s.credential.Close(); err != nil {
+				s.closeErr = fmt.Errorf("status socket: removing socket credential: %w", err)
+				if s.logger != nil {
+					s.logger.Warn("status socket credential cleanup failed", "error", err)
+				}
+			}
+		}
 	})
+	return s.closeErr
 }
 
 const (
@@ -349,6 +397,11 @@ func (r *remoteStore) watchOnce(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
+	if socketauth.Enabled() {
+		if err := socketauth.AuthenticateClient(conn, r.socket); err != nil {
+			return err
+		}
+	}
 	if !r.checkSocket() {
 		return errors.New("status socket identity changed")
 	}
@@ -406,6 +459,12 @@ func (r *remoteStore) Snapshot() endpoint.Snapshot {
 	}
 	conn, err := net.DialTimeout("unix", r.socket, timeout)
 	if err == nil {
+		if socketauth.Enabled() {
+			if err := socketauth.AuthenticateClient(conn, r.socket); err != nil {
+				_ = conn.Close()
+				return r.unknownSnapshot()
+			}
+		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 		_, werr := io.WriteString(conn, "snapshot\n")
@@ -461,6 +520,12 @@ func RunStdioAttach(ctx context.Context, agentID, runtimeDir string, level polic
 	conn, err := net.DialTimeout("unix", layout.StatusSocket, time.Second)
 	if err != nil {
 		return fmt.Errorf("attach %s: %w", agentID, err)
+	}
+	if socketauth.Enabled() {
+		if err := socketauth.AuthenticateClient(conn, layout.StatusSocket); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("attach %s: %w", agentID, err)
+		}
 	}
 	_ = conn.Close()
 	store := &remoteStore{agentID: agentID, socket: layout.StatusSocket, timeout: time.Second, ready: make(chan struct{})}

@@ -410,7 +410,12 @@ func runCLI(args []string) int {
 	signalDone := make(chan struct{})
 	var stopRequested atomic.Bool
 	var stopSignal atomic.Int32
-	var childPID atomic.Int64
+	var childProc atomic.Pointer[os.Process]
+	signalChild := func(sig os.Signal) {
+		if proc := childProc.Load(); proc != nil {
+			_ = adapter.SignalProcessHandle(proc, sig)
+		}
+	}
 	go func() {
 		defer close(signalDone)
 		for {
@@ -435,9 +440,7 @@ func runCLI(args []string) int {
 				case stopNotify <- struct{}{}:
 				default:
 				}
-				if pid := childPID.Load(); pid > 0 {
-					_ = adapter.SignalGroup(int(pid), sig)
-				}
+				signalChild(sig)
 			}
 		}
 	}()
@@ -481,14 +484,14 @@ func runCLI(args []string) int {
 		Logger:            logger,
 		IdleAfter:         opts.idleAfter,
 		HeartbeatInterval: opts.heartbeat,
-		OnStart: func(pid int) {
-			childPID.Store(int64(pid))
+		OnStartProcess: func(proc *os.Process) {
+			childProc.Store(proc)
 			if stopRequested.Load() {
 				sig := os.Signal(syscall.SIGTERM)
 				if s := stopSignal.Load(); s > 0 {
 					sig = syscall.Signal(s)
 				}
-				_ = adapter.SignalGroup(pid, sig)
+				_ = adapter.SignalProcessHandle(proc, sig)
 				cancelAdapter()
 			}
 		},
@@ -525,9 +528,7 @@ func runCLI(args []string) int {
 		case o := <-outcomeCh:
 			return o, true
 		case <-time.After(startupOutcomeTimeout):
-			if pid := childPID.Load(); pid > 0 {
-				_ = adapter.SignalGroup(int(pid), syscall.SIGKILL)
-			}
+			signalChild(syscall.SIGKILL)
 			select {
 			case o := <-outcomeCh:
 				return o, true
@@ -572,9 +573,7 @@ startupWait:
 		// into serving: keep the cleanup error, close the listener, stop
 		// signal handling, and make one final bounded SIGKILL attempt against
 		// the published child group before returning.
-		if pid := childPID.Load(); pid > 0 {
-			_ = adapter.SignalGroup(int(pid), syscall.SIGKILL)
-		}
+		signalChild(syscall.SIGKILL)
 		fmt.Fprintf(stderr, "agentstatus run: %v\n", outcome.err)
 		cleanupServing(svc, httpServer, listener, stdioCancel, stdioErrCh, !stdioExited, opts.stdio)
 		stopSignals()
@@ -620,9 +619,7 @@ startupWait:
 				}
 				stopRequested.Store(true)
 				cancelAdapter()
-				if pid := childPID.Load(); pid > 0 {
-					_ = adapter.SignalGroup(int(pid), syscall.SIGTERM)
-				}
+				signalChild(syscall.SIGTERM)
 			case err := <-httpCh:
 				httpCh = nil
 				if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -630,14 +627,12 @@ startupWait:
 				}
 				stopRequested.Store(true)
 				cancelAdapter()
-				if pid := childPID.Load(); pid > 0 {
-					_ = adapter.SignalGroup(int(pid), syscall.SIGTERM)
-				}
+				signalChild(syscall.SIGTERM)
 			}
 		}
 	}
 
-	childPID.Store(0)
+	childProc.Store(nil)
 	if outcome.err != nil {
 		fmt.Fprintf(stderr, "agentstatus run: %v\n", outcome.err)
 		cleanupServing(svc, httpServer, listener, stdioCancel, stdioErrCh, !stdioExited, opts.stdio)

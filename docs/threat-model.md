@@ -44,9 +44,21 @@ There are no write tools. Callers can observe the agent but never control it.
 
 ### 1.4 What readers should assume
 
-- The host OS enforces Unix user separation, file modes and peer
-  credentials correctly. Root and the agent's own user are trusted on the
-  host where the agent runs.
+- The host OS enforces user separation, file modes/ACLs and peer credentials
+  correctly. Root and the agent's own user are trusted on the host where the
+  agent runs. On Windows, AF_UNIX sockets expose only a peer PID that cannot
+  be bound safely to the connecting process, so local socket servers use a
+  per-socket random 256-bit token stored in a sibling `<socket>.token` file,
+  presented as the first handshake line and compared in constant time; the
+  token rotates when the server restarts and is deleted when it stops. The
+  token is a bearer secret and on Windows gets its own protected owner-only
+  DACL (granting full access only to the current user SID), applied when the
+  file is created and verified before the token is written; failure removes
+  the token and fails closed. Temporary adapter-check and Hermes event socket
+  directories are created with the same owner-only protection. Because Unix
+  file modes are not enforced as ACLs, AF_UNIX sockets and other runtime files
+  still rely on the runtime directory NTFS ACL, and same-user processes are
+  trusted.
 - Clocks on roster nodes stay within the configured skew window (60 seconds
   by default, configurable from 1 to 300 seconds). A clock outside it causes
   denials, not acceptances.
@@ -674,10 +686,22 @@ the design, residual risk, and what backs the mitigation.
   and injects false status or secrets.
 - Boundary: B1.
 - Effect: Forged status (A11 in effect), or data planted for collection.
-- Mitigation: Socket mode 0600 and a peer-credential check.
-- Residual: Any same-user process can act as the adapter. This is accepted;
-  same-user is trusted. R-24: a second hello while a session is active is
-  rejected, or replaces the old session explicitly; it never merges with it.
+- Mitigation: Socket mode 0600 and a peer-credential check on Unix. On
+  Windows, AF_UNIX exposes only a peer PID, and reopening that numeric PID
+  cannot be bound to the connecting process without a PID-reuse race, so
+  `PeerCredentials` fails closed and socket servers use a connection-bound
+  credential instead: a fresh random 256-bit token written atomically to a
+  sibling `<socket>.token` file, which gets a protected DACL granting full
+  access only to the current user SID (applied at file creation and verified
+  before the token is written, failing closed by removing the token otherwise),
+  deleted on stop only if it still carries that server's token, and rotated on
+  restart under a per-path lock. Clients present the token as the first
+  newline-terminated line; the server compares it in constant time and rejects
+  missing or wrong tokens before any handler runs.
+- Residual: Any same-user process can read the token file (or otherwise act
+  as the adapter). This is accepted; same-user is trusted. R-24: a second
+  hello while a session is active is rejected, or replaces the old session
+  explicitly; it never merges with it.
 - Backed by: T-ADAPTER-OTHERUID (connection refused). T-ADAPTER-MODE.
   T-ADAPTER-DOUBLE-HELLO.
 
@@ -1016,7 +1040,7 @@ acceptable.
 | Two different rosters with the same version (R-15) | Equivocation or coordinator compromise |
 | Roster or revocation list age against its expiry | Distribution failure (TM-18) |
 | Count of redaction withholds per detector | A harness change that leaks secrets |
-| Adapter sessions rejected (peer credentials, validation, long lines) | Spoofing or adapter bugs |
+| Adapter sessions rejected (peer credentials or socket token, validation, long lines) | Spoofing or adapter bugs |
 | Subscription count and slow-consumer closures | TM-37, TM-38 |
 | Supervisor restarts per endpoint | A crash loop or exhaustion (TM-41) |
 | Pin mismatches reported by consumers | Interception, or a rotation done out of order |

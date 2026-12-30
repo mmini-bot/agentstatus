@@ -23,6 +23,7 @@ import (
 	"github.com/mmini-bot/agentstatus/internal/mcpserver"
 	"github.com/mmini-bot/agentstatus/internal/policy"
 	"github.com/mmini-bot/agentstatus/internal/serve"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 const (
@@ -454,13 +455,29 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if err := os.Remove(controlPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	cleanupCredential := func() error { return nil }
+	var credential *socketauth.ServerCredential
+	if socketauth.Enabled() {
+		credential, err = socketauth.NewServerCredential(controlPath)
+		if err != nil {
+			return fmt.Errorf("creating control socket credential: %w", err)
+		}
+		cleanupCredential = func() error { return credential.Close() }
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: controlPath, Net: "unix"})
 	if err != nil {
+		if cerr := cleanupCredential(); cerr != nil {
+			return errors.Join(fmt.Errorf("listening on control socket: %w", err),
+				fmt.Errorf("removing control socket credential: %w", cerr))
+		}
 		return fmt.Errorf("listening on control socket: %w", err)
 	}
 	if err := os.Chmod(controlPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(controlPath)
+		if cerr := cleanupCredential(); cerr != nil {
+			return errors.Join(err, fmt.Errorf("removing control socket credential: %w", cerr))
+		}
 		return err
 	}
 	s.mu.Lock()
@@ -470,6 +487,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if err := s.loadAndAdopt(runCtx); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(controlPath)
+		if cerr := cleanupCredential(); cerr != nil {
+			return errors.Join(err, fmt.Errorf("removing control socket credential: %w", cerr))
+		}
 		return err
 	}
 	s.mu.Lock()
@@ -479,13 +499,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
-		s.acceptLoop(runCtx, ln)
+		s.acceptLoop(runCtx, ln, credential)
 	}()
 
 	<-runCtx.Done()
 	_ = ln.Close()
 	_ = os.Remove(controlPath)
 	<-acceptDone
+	if err := cleanupCredential(); err != nil {
+		return fmt.Errorf("removing control socket credential: %w", err)
+	}
 	return nil
 }
 
@@ -522,19 +545,6 @@ func (s *Supervisor) registerAdopted(ctx context.Context, st *agentState) {
 	s.agents[st.reg.AgentID] = st
 	s.mu.Unlock()
 	s.logger.Info("re-adopted running endpoint", "agent_id", st.reg.AgentID, "pid", st.pid)
-}
-
-func socketPeerPID(path string) (int, bool) {
-	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
-	if err != nil {
-		return 0, false
-	}
-	defer conn.Close()
-	peer, err := adapter.PeerCredentials(conn)
-	if err != nil || peer.UID != os.Getuid() || peer.PID <= 0 {
-		return 0, false
-	}
-	return peer.PID, true
 }
 
 // liveEndpointEligibilityCompatible reports whether a running endpoint's
@@ -684,7 +694,9 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 				// preserving compatible identity and retention state.
 				s.stopVerifiedEndpoint(identity.PID, identity.Start)
 				if configMatches && identityMatches {
-					cleanupEndpointDirForOrdinaryRecovery(layout)
+					if err := cleanupEndpointDirForOrdinaryRecovery(layout); err != nil {
+						s.logger.Warn("cleaning stale endpoint files failed", "agent_id", id, "error", err)
+					}
 				} else {
 					cleanupEndpointDirForFreshGeneration(layout)
 				}
@@ -695,7 +707,9 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 				if hasPersisted && sameEndpointConfig(oldReg, reg) {
 					// Ordinary recovery of the same generation: keep
 					// compatible persisted state, including gone metadata.
-					cleanupEndpointDirForOrdinaryRecovery(layout)
+					if err := cleanupEndpointDirForOrdinaryRecovery(layout); err != nil {
+						s.logger.Warn("cleaning stale endpoint files failed", "agent_id", id, "error", err)
+					}
 				} else {
 					cleanupEndpointDirForFreshGeneration(layout)
 				}
@@ -741,7 +755,9 @@ func (s *Supervisor) loadAndAdopt(ctx context.Context) error {
 		}
 		// Ordinary recovery of a persisted registration keeps compatible
 		// persisted endpoint state; only stale runtime files are removed.
-		cleanupEndpointDirForOrdinaryRecovery(layout)
+		if err := cleanupEndpointDirForOrdinaryRecovery(layout); err != nil {
+			s.logger.Warn("cleaning stale endpoint files failed", "agent_id", id, "error", err)
+		}
 		_ = os.Remove(layout.RetentionMarker)
 		st, err := s.initFreshState(reg, layout)
 		if err != nil {
@@ -953,11 +969,21 @@ func (s *Supervisor) removeAgentDirPreservingRosterHistory(agentID string, layou
 // cleanupEndpointDirForOrdinaryRecovery removes stale runtime coordination
 // files for a dead endpoint of the same generation while preserving state.json
 // so gone metadata and compatible persisted state survive a supervisor restart.
-func cleanupEndpointDirForOrdinaryRecovery(layout serve.Layout) {
+func cleanupEndpointDirForOrdinaryRecovery(layout serve.Layout) error {
 	removePIDFiles(layout.PidFile, layout.PidStartFile)
 	_ = os.Remove(layout.IdentityFile)
 	_ = os.Remove(layout.AdapterSocket)
 	_ = os.Remove(layout.StatusSocket)
+	var err error
+	if socketauth.Enabled() {
+		if rerr := socketauth.RemoveTokenFile(layout.AdapterSocket); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("removing adapter socket credential: %w", rerr))
+		}
+		if rerr := socketauth.RemoveTokenFile(layout.StatusSocket); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("removing status socket credential: %w", rerr))
+		}
+	}
+	return err
 }
 
 // cleanupEndpointDirForFreshGeneration removes everything in the disposable
@@ -1164,11 +1190,17 @@ func (s *Supervisor) addressInUseByOtherLocked(agentID, addr string) bool {
 	return false
 }
 
-func (s *Supervisor) acceptLoop(ctx context.Context, ln *net.UnixListener) {
+func (s *Supervisor) acceptLoop(ctx context.Context, ln *net.UnixListener, credential *socketauth.ServerCredential) {
 	for {
 		conn, err := ln.AcceptUnix()
 		if err != nil {
 			return
+		}
+		if socketauth.Enabled() {
+			if err := credential.AuthenticateConn(conn); err != nil {
+				_ = conn.Close()
+				continue
+			}
 		}
 		go s.handleControlConn(ctx, conn)
 	}
@@ -1176,9 +1208,11 @@ func (s *Supervisor) acceptLoop(ctx context.Context, ln *net.UnixListener) {
 
 func (s *Supervisor) handleControlConn(ctx context.Context, conn *net.UnixConn) {
 	defer conn.Close()
-	peer, err := adapter.PeerCredentials(conn)
-	if err != nil || peer.UID != os.Getuid() {
-		return
+	if !socketauth.Enabled() {
+		peer, err := adapter.PeerCredentials(conn)
+		if err != nil || !peer.SameUser() {
+			return
+		}
 	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	// Bound the request read before any large allocation.
@@ -1711,6 +1745,14 @@ func (s *Supervisor) cleanupExitFiles(st *agentState) {
 	_ = os.Remove(st.layout.IdentityFile)
 	_ = os.Remove(st.layout.AdapterSocket)
 	_ = os.Remove(st.layout.StatusSocket)
+	if socketauth.Enabled() {
+		if err := socketauth.RemoveTokenFile(st.layout.AdapterSocket); err != nil {
+			s.logger.Warn("removing adapter socket credential failed", "agent_id", st.reg.AgentID, "error", err)
+		}
+		if err := socketauth.RemoveTokenFile(st.layout.StatusSocket); err != nil {
+			s.logger.Warn("removing status socket credential failed", "agent_id", st.reg.AgentID, "error", err)
+		}
+	}
 }
 
 func (s *Supervisor) handleChildExit(ctx context.Context, st *agentState, exitErr error, spawnAt time.Time, backoff *time.Duration) bool {
@@ -1953,6 +1995,14 @@ func (s *Supervisor) retire(st *agentState) bool {
 	_ = os.Remove(st.layout.IdentityFile)
 	_ = os.Remove(st.layout.AdapterSocket)
 	_ = os.Remove(st.layout.StatusSocket)
+	if socketauth.Enabled() {
+		if err := socketauth.RemoveTokenFile(st.layout.AdapterSocket); err != nil {
+			s.logger.Warn("removing adapter socket credential failed", "agent_id", agentID, "error", err)
+		}
+		if err := socketauth.RemoveTokenFile(st.layout.StatusSocket); err != nil {
+			s.logger.Warn("removing status socket credential failed", "agent_id", agentID, "error", err)
+		}
+	}
 	s.removeAgentDirPreservingRosterHistory(agentID, st.layout)
 	s.lifecycleMu.Unlock()
 	s.logger.Info("retired endpoint after retention", "agent_id", agentID)
@@ -1961,21 +2011,23 @@ func (s *Supervisor) retire(st *agentState) bool {
 }
 
 func (s *Supervisor) stopVerifiedEndpoint(pid int, start string) {
-	if pid <= 0 || start == "" || !adapter.ProcessAlive(pid, start) {
+	proc, ok := openVerifiedProcess(pid, start)
+	if !ok {
 		return
 	}
-	terminateProcess(pid)
+	defer proc.close()
+	proc.terminate()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !adapter.ProcessAlive(pid, start) {
+		if !proc.alive() {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	killProcess(pid)
+	proc.kill()
 	deadline = time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		if !adapter.ProcessAlive(pid, start) {
+		if !proc.alive() {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -2018,6 +2070,11 @@ func Client(ctx context.Context, controlSocket string, req RegisterRequest) (Reg
 		return resp, err
 	}
 	defer conn.Close()
+	if socketauth.Enabled() {
+		if err := socketauth.AuthenticateClient(conn, controlSocket); err != nil {
+			return resp, err
+		}
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {

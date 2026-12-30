@@ -365,7 +365,15 @@ Level 4 (`holder`), golden `testdata/schema-v1/snapshot-level-4.json`:
 
 - Transport: Unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`), mode 0600
   inside an owner-only runtime directory. The endpoint verifies the peer user
-  id with kernel peer credentials; there is no remote transport.
+  id with kernel peer credentials on Unix; there is no remote transport. On
+  Windows, where kernel peer credentials fail closed, the endpoint writes a
+  random 256-bit token to the sibling `<socket>.token` file (created with and
+  verified to have a protected owner-only Windows DACL, with the runtime
+  directory ACL as the remaining boundary for sockets and other files), and
+  the adapter must present that token as the first
+  newline-terminated line of the connection before the first version-1 JSON
+  message. Missing or wrong tokens are rejected before any handler runs; the
+  token rotates when the endpoint restarts.
 - Each message is one JSON object on one line terminated by `\n`. A line is
   limited to 65536 bytes (64 KiB) including its terminator. The endpoint
   strips a trailing LF and optional CR. Empty lines are ignored without a
@@ -378,8 +386,10 @@ Level 4 (`holder`), golden `testdata/schema-v1/snapshot-level-4.json`:
 - `hello` must be the first message on every connection. It declares the
   signals the adapter will send. A second `hello` on one connection is
   rejected; after a reconnect the adapter must send a fresh `hello`.
-- The endpoint records the adapter's own PID from peer credentials separately
-  from the agent PID reported in `hello`.
+- On Unix the endpoint records the adapter's own PID from peer credentials
+  separately from the agent PID reported in `hello`; on Windows the token
+  credential authenticates the connection and no adapter PID is derived from
+  peer credentials.
 
 ### 2.2 Signals and message types
 

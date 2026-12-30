@@ -5,6 +5,8 @@ package supervisor
 import (
 	"os"
 	"syscall"
+
+	"github.com/mmini-bot/agentstatus/internal/adapter"
 )
 
 func ownProcessGroup() *syscall.SysProcAttr {
@@ -30,6 +32,32 @@ func killProcess(pid int) {
 func killProcessGroup(pid int) {
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
+
+type verifiedProcess struct {
+	pid   int
+	start string
+}
+
+func openVerifiedProcess(pid int, start string) (*verifiedProcess, bool) {
+	if pid <= 0 || start == "" || !adapter.ProcessAlive(pid, start) {
+		return nil, false
+	}
+	return &verifiedProcess{pid: pid, start: start}, true
+}
+
+func (p *verifiedProcess) alive() bool {
+	return adapter.ProcessAlive(p.pid, p.start)
+}
+
+func (p *verifiedProcess) terminate() {
+	terminateProcess(p.pid)
+}
+
+func (p *verifiedProcess) kill() {
+	killProcess(p.pid)
+}
+
+func (p *verifiedProcess) close() {}
 
 // lockExclusive takes an exclusive non-blocking advisory lock on path.
 func lockExclusive(path string) (*os.File, error) {

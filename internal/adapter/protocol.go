@@ -58,6 +58,9 @@ type Peer struct {
 	PID int
 	UID int
 	GID int
+	// UserSID is the Windows user security identifier of the peer process
+	// token; it is empty on Unix platforms.
+	UserSID string
 	// Generation identifies one accepted adapter connection. Callbacks for a
 	// superseded connection are ignored.
 	Generation uint64

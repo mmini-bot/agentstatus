@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 // Helper environment variable names used by the simulator test helper.
@@ -39,6 +41,12 @@ func Connect(socketPath string) (net.Conn, error) {
 	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
 	if err != nil {
 		return nil, err
+	}
+	if socketauth.Enabled() {
+		if err := socketauth.AuthenticateClient(conn, socketPath); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
 	}
 	return conn, nil
 }

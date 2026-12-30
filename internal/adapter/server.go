@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"sync"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 // MessageSink receives validated adapter messages and connection events.
@@ -45,6 +48,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	ln         *net.UnixListener
+	credential *socketauth.ServerCredential
 	active     *connState
 	nextGen    uint64
 	conns      map[uint64]net.Conn
@@ -111,21 +115,40 @@ func (s *Server) Start() error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	var credential *socketauth.ServerCredential
+	if socketauth.Enabled() {
+		var err error
+		credential, err = socketauth.NewServerCredential(s.socketPath)
+		if err != nil {
+			return err
+		}
+	}
 	addr := &net.UnixAddr{Name: s.socketPath, Net: "unix"}
 	ln, err := net.ListenUnix("unix", addr)
 	if err != nil {
+		if credential != nil {
+			if cerr := credential.Close(); cerr != nil {
+				return errors.Join(err, fmt.Errorf("adapter server: removing socket credential: %w", cerr))
+			}
+		}
 		return err
 	}
 	if err := os.Chmod(s.socketPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(s.socketPath)
+		if credential != nil {
+			if cerr := credential.Close(); cerr != nil {
+				return errors.Join(err, fmt.Errorf("adapter server: removing socket credential: %w", cerr))
+			}
+		}
 		return err
 	}
 	s.mu.Lock()
 	s.ln = ln
+	s.credential = credential
 	s.acceptDone = make(chan struct{})
 	s.mu.Unlock()
-	go s.acceptLoop(ln)
+	go s.acceptLoop(ln, credential)
 	return nil
 }
 
@@ -139,6 +162,8 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	ln := s.ln
+	credential := s.credential
+	s.credential = nil
 	done := s.acceptDone
 	conns := make([]net.Conn, 0, len(s.conns)+1)
 	for _, c := range s.conns {
@@ -158,16 +183,24 @@ func (s *Server) Close() error {
 		<-done
 	}
 	s.connWG.Wait()
+	var closeErr error
 	if s.socketPath != "" {
-		_ = os.Remove(s.socketPath)
+		if err := os.Remove(s.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			closeErr = fmt.Errorf("adapter server: removing socket: %w", err)
+		}
 	}
-	return nil
+	if credential != nil {
+		if err := credential.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("adapter server: removing socket credential: %w", err))
+		}
+	}
+	return closeErr
 }
 
 // SocketPath returns the configured socket path.
 func (s *Server) SocketPath() string { return s.socketPath }
 
-func (s *Server) acceptLoop(ln *net.UnixListener) {
+func (s *Server) acceptLoop(ln *net.UnixListener, credential *socketauth.ServerCredential) {
 	defer close(s.acceptDone)
 	for {
 		conn, err := ln.AcceptUnix()
@@ -181,20 +214,30 @@ func (s *Server) acceptLoop(ln *net.UnixListener) {
 			s.logger.Warn("adapter socket accept failed", "error", err)
 			continue
 		}
-		credentials := s.peerCredentials
-		if credentials == nil {
-			credentials = PeerCredentials
-		}
-		peer, err := credentials(conn)
-		if err != nil {
-			s.logger.Warn("adapter peer credentials unavailable; closing connection", "error", err)
-			_ = conn.Close()
-			continue
-		}
-		if peer.UID != os.Getuid() {
-			s.logger.Warn("adapter peer uid mismatch; closing connection", "peer_uid", peer.UID, "uid", os.Getuid())
-			_ = conn.Close()
-			continue
+		var peer Peer
+		if socketauth.Enabled() {
+			if err := credential.AuthenticateConn(conn); err != nil {
+				s.logger.Warn("adapter socket credential rejected; closing connection", "error", err)
+				_ = conn.Close()
+				continue
+			}
+		} else {
+			credentials := s.peerCredentials
+			if credentials == nil {
+				credentials = PeerCredentials
+			}
+			var err error
+			peer, err = credentials(conn)
+			if err != nil {
+				s.logger.Warn("adapter peer credentials unavailable; closing connection", "error", err)
+				_ = conn.Close()
+				continue
+			}
+			if !peer.SameUser() {
+				s.logger.Warn("adapter peer uid mismatch; closing connection", "peer_uid", peer.UID, "uid", os.Getuid(), "peer_pid", peer.PID)
+				_ = conn.Close()
+				continue
+			}
 		}
 		s.mu.Lock()
 		if s.closed {

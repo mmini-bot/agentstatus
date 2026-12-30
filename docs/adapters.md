@@ -389,11 +389,12 @@ or `busy`.
   supplies output and CPU timestamps; its hang rule requires both timestamps to
   be older than `hang_after` while busy. An adapter that declares only
   `heartbeat` (no progress and no activity evidence) is never marked `stalled`.
-- **Adapter death versus agent death.** The endpoint records the adapter's own
-  PID from kernel peer credentials separately from the `agent_pid` in `hello`.
-  A dead or disconnected adapter makes the agent `unobserved` while the
-  verified agent process lives; when the agent itself dies, the state becomes
-  `gone` and sensitive data is dropped.
+- **Adapter death versus agent death.** On Unix the endpoint records the
+  adapter's own PID from kernel peer credentials separately from the
+  `agent_pid` in `hello`; on Windows the adapter socket token authenticates
+  the connection instead. A dead or disconnected adapter makes the agent
+  `unobserved` while the verified agent process lives; when the agent itself
+  dies, the state becomes `gone` and sensitive data is dropped.
 
 ## 7. Privacy checklist
 
@@ -422,7 +423,9 @@ agentstatus adapter-check [--strict] [--duration 30s] [--reject PATH]...
 ```
 
 `adapter-check` creates a temporary owner-only directory with a 0600 Unix
-socket, passes its path to the adapter command in
+socket (on Windows the directory is created with an owner-only DACL and the
+sibling token file gets its own protected owner-only DACL at creation), passes
+its path to the adapter command in
 `AGENTSTATUS_ADAPTER_SOCKET`, runs the command, and acts as a fake endpoint for
 the duration. It validates with the endpoint's own adapter ingestion validator,
 so a passing adapter gets the same verdict as the real endpoint would give.

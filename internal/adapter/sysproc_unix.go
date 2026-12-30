@@ -26,3 +26,12 @@ func SignalGroup(pid int, sig os.Signal) error {
 	}
 	return nil
 }
+
+// SignalProcessHandle sends sig to the process group of the child process p
+// while preserving the Unix process-group termination behavior.
+func SignalProcessHandle(p *os.Process, sig os.Signal) error {
+	if p == nil {
+		return errors.New("invalid process")
+	}
+	return SignalGroup(p.Pid, sig)
+}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 // AdapterSocketEnv is the environment variable adapter-check uses to pass the
@@ -67,9 +68,10 @@ type CheckReport struct {
 }
 
 type checkRun struct {
-	cfg    CheckConfig
-	ingest *Ingest
-	store  *endpoint.Store
+	cfg        CheckConfig
+	ingest     *Ingest
+	store      *endpoint.Store
+	credential *socketauth.ServerCredential
 
 	rejectPaths map[string]bool
 	rejectOrder []string
@@ -94,7 +96,7 @@ type checkRun struct {
 
 // RunCheck runs an adapter command against a temporary fake endpoint socket
 // and validates its protocol behaviour.
-func RunCheck(ctx context.Context, cfg CheckConfig) (*CheckReport, error) {
+func RunCheck(ctx context.Context, cfg CheckConfig) (report *CheckReport, runErr error) {
 	if len(cfg.Command) == 0 || cfg.Command[0] == "" {
 		return nil, errors.New("adapter-check: empty adapter command")
 	}
@@ -120,13 +122,22 @@ func RunCheck(ctx context.Context, cfg CheckConfig) (*CheckReport, error) {
 		ctx = context.Background()
 	}
 
-	dir, sock, ln, err := listenCheckSocket()
+	dir, sock, ln, credential, err := listenCheckSocket()
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		_ = ln.Close()
-		_ = os.RemoveAll(dir)
+		var cleanupErr error
+		if credential != nil {
+			cleanupErr = credential.Close()
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("removing temporary directory: %w", err))
+		}
+		if cleanupErr != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("adapter-check: cleanup: %w", cleanupErr))
+		}
 	}()
 
 	store := endpoint.NewStore(endpoint.Config{
@@ -137,6 +148,7 @@ func RunCheck(ctx context.Context, cfg CheckConfig) (*CheckReport, error) {
 		cfg:         cfg,
 		store:       store,
 		ingest:      NewIngest(IngestConfig{Store: store}),
+		credential:  credential,
 		rejectPaths: rejectPaths,
 		rejectOrder: rejectOrder,
 		failures:    make(map[string][]string),
@@ -168,7 +180,6 @@ func RunCheck(ctx context.Context, cfg CheckConfig) (*CheckReport, error) {
 		<-acceptDone
 		return nil, fmt.Errorf("adapter-check: starting %q: %w", cfg.Command[0], err)
 	}
-	pid := cmd.Process.Pid
 	exitCh := make(chan error, 1)
 	go func() {
 		exitCh <- cmd.Wait()
@@ -191,12 +202,12 @@ func RunCheck(ctx context.Context, cfg CheckConfig) (*CheckReport, error) {
 		ctxErr = ctx.Err()
 	}
 	if !childExited {
-		_ = SignalGroup(pid, syscall.SIGTERM)
+		_ = SignalProcessHandle(cmd.Process, syscall.SIGTERM)
 		select {
 		case waitErr = <-exitCh:
 			childExited = true
 		case <-time.After(checkChildShutdownGrace):
-			_ = SignalGroup(pid, syscall.SIGKILL)
+			_ = SignalProcessHandle(cmd.Process, syscall.SIGKILL)
 			_ = cmd.Process.Kill()
 			select {
 			case waitErr = <-exitCh:
@@ -222,14 +233,14 @@ func RunCheck(ctx context.Context, cfg CheckConfig) (*CheckReport, error) {
 		<-drainDone
 	}
 
-	report := run.report(startAt, endAt)
+	report = run.report(startAt, endAt)
 	if ctxErr != nil {
 		return report, ctxErr
 	}
 	return report, nil
 }
 
-func listenCheckSocket() (string, string, *net.UnixListener, error) {
+func listenCheckSocket() (string, string, *net.UnixListener, *socketauth.ServerCredential, error) {
 	bases := []string{""}
 	if runtime.GOOS == "darwin" {
 		bases = []string{"/tmp"}
@@ -238,13 +249,8 @@ func listenCheckSocket() (string, string, *net.UnixListener, error) {
 	}
 	var lastErr error
 	for _, base := range bases {
-		dir, err := os.MkdirTemp(base, "asck-")
+		dir, err := socketauth.MkdirTempPrivate(base, "asck-")
 		if err != nil {
-			lastErr = err
-			continue
-		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			_ = os.RemoveAll(dir)
 			lastErr = err
 			continue
 		}
@@ -254,24 +260,43 @@ func listenCheckSocket() (string, string, *net.UnixListener, error) {
 			lastErr = fmt.Errorf("temporary socket path %q is too long", sock)
 			continue
 		}
+		var credential *socketauth.ServerCredential
+		if socketauth.Enabled() {
+			credential, err = socketauth.NewServerCredential(sock)
+			if err != nil {
+				_ = os.RemoveAll(dir)
+				lastErr = err
+				continue
+			}
+		}
 		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
 		if err != nil {
-			_ = os.RemoveAll(dir)
 			lastErr = err
+			if credential != nil {
+				if cerr := credential.Close(); cerr != nil {
+					lastErr = errors.Join(err, fmt.Errorf("adapter-check: removing socket credential: %w", cerr))
+				}
+			}
+			_ = os.RemoveAll(dir)
 			continue
 		}
 		if err := os.Chmod(sock, 0o600); err != nil {
 			_ = ln.Close()
-			_ = os.RemoveAll(dir)
 			lastErr = err
+			if credential != nil {
+				if cerr := credential.Close(); cerr != nil {
+					lastErr = errors.Join(err, fmt.Errorf("adapter-check: removing socket credential: %w", cerr))
+				}
+			}
+			_ = os.RemoveAll(dir)
 			continue
 		}
-		return dir, sock, ln, nil
+		return dir, sock, ln, credential, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no usable temporary directory")
 	}
-	return "", "", nil, fmt.Errorf("adapter-check: creating temporary socket: %w", lastErr)
+	return "", "", nil, nil, fmt.Errorf("adapter-check: creating temporary socket: %w", lastErr)
 }
 
 func (r *checkRun) fail(name, detail string) {
@@ -307,10 +332,19 @@ func (r *checkRun) acceptLoop(ln *net.UnixListener, wg *sync.WaitGroup, done cha
 		if err != nil {
 			return
 		}
-		peer, err := PeerCredentials(conn)
-		if err != nil || peer.UID != os.Getuid() {
-			_ = conn.Close()
-			continue
+		var peer Peer
+		if socketauth.Enabled() {
+			if err := r.credential.AuthenticateConn(conn); err != nil {
+				_ = conn.Close()
+				continue
+			}
+		} else {
+			var err error
+			peer, err = PeerCredentials(conn)
+			if err != nil || !peer.SameUser() {
+				_ = conn.Close()
+				continue
+			}
 		}
 		r.mu.Lock()
 		r.nextGen++

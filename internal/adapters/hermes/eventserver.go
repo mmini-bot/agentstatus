@@ -3,6 +3,7 @@ package hermes
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 const maxShimEventLineBytes = 64 * 1024
@@ -18,10 +20,11 @@ const maxShimEventLineBytes = 64 * 1024
 var errShimLineTooLong = errors.New("shim event line exceeds limit")
 
 type shimServer struct {
-	sidecar *Sidecar
-	dir     string
-	sock    string
-	ln      *net.UnixListener
+	sidecar    *Sidecar
+	dir        string
+	sock       string
+	ln         *net.UnixListener
+	credential *socketauth.ServerCredential
 
 	mu         sync.Mutex
 	closed     bool
@@ -42,13 +45,8 @@ func startShimServer(s *Sidecar) (*shimServer, error) {
 	}
 	var lastErr error
 	for _, base := range bases {
-		dir, err := os.MkdirTemp(base, "ash-")
+		dir, err := socketauth.MkdirTempPrivate(base, "ash-")
 		if err != nil {
-			lastErr = err
-			continue
-		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			_ = os.RemoveAll(dir)
 			lastErr = err
 			continue
 		}
@@ -58,16 +56,35 @@ func startShimServer(s *Sidecar) (*shimServer, error) {
 			lastErr = errors.New("event socket path is too long")
 			continue
 		}
+		var credential *socketauth.ServerCredential
+		if socketauth.Enabled() {
+			credential, err = socketauth.NewServerCredential(sock)
+			if err != nil {
+				_ = os.RemoveAll(dir)
+				lastErr = err
+				continue
+			}
+		}
 		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
 		if err != nil {
-			_ = os.RemoveAll(dir)
 			lastErr = err
+			if credential != nil {
+				if cerr := credential.Close(); cerr != nil {
+					lastErr = errors.Join(err, fmt.Errorf("hermes event server: removing socket credential: %w", cerr))
+				}
+			}
+			_ = os.RemoveAll(dir)
 			continue
 		}
 		if err := os.Chmod(sock, 0o600); err != nil {
 			_ = ln.Close()
-			_ = os.RemoveAll(dir)
 			lastErr = err
+			if credential != nil {
+				if cerr := credential.Close(); cerr != nil {
+					lastErr = errors.Join(err, fmt.Errorf("hermes event server: removing socket credential: %w", cerr))
+				}
+			}
+			_ = os.RemoveAll(dir)
 			continue
 		}
 		srv := &shimServer{
@@ -75,6 +92,7 @@ func startShimServer(s *Sidecar) (*shimServer, error) {
 			dir:        dir,
 			sock:       sock,
 			ln:         ln,
+			credential: credential,
 			conns:      make(map[uint64]net.Conn),
 			acceptDone: make(chan struct{}),
 		}
@@ -96,10 +114,17 @@ func (srv *shimServer) acceptLoop() {
 		if err != nil {
 			return
 		}
-		peer, err := adapter.PeerCredentials(conn)
-		if err != nil || peer.UID != os.Getuid() {
-			_ = conn.Close()
-			continue
+		if socketauth.Enabled() {
+			if err := srv.credential.AuthenticateConn(conn); err != nil {
+				_ = conn.Close()
+				continue
+			}
+		} else {
+			peer, err := adapter.PeerCredentials(conn)
+			if err != nil || !peer.SameUser() {
+				_ = conn.Close()
+				continue
+			}
 		}
 		srv.mu.Lock()
 		if srv.closed {
@@ -205,10 +230,18 @@ func (srv *shimServer) Close() error {
 	}
 	<-srv.acceptDone
 	srv.wg.Wait()
-	if srv.dir != "" {
-		_ = os.RemoveAll(srv.dir)
+	var err error
+	if srv.credential != nil {
+		if cerr := srv.credential.Close(); cerr != nil {
+			err = fmt.Errorf("hermes event server: removing socket credential: %w", cerr)
+		}
 	}
-	return nil
+	if srv.dir != "" {
+		if rerr := os.RemoveAll(srv.dir); rerr != nil && err == nil {
+			err = fmt.Errorf("hermes event server: removing temporary directory: %w", rerr)
+		}
+	}
+	return err
 }
 
 func (s *Sidecar) recordMalformedLine() {

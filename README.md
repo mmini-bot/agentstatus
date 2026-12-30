@@ -159,7 +159,9 @@ token; `agentstatus register` resolves it from the OS if omitted):
 The response is one JSON line containing `ok`, `address`, `url` and
 `adapter_socket`. The control socket is mode 0600 and checks peer user id with
 `SO_PEERCRED` on Linux (LOCAL_PEERCRED on macOS with a documented fallback to
-connection liveness if LOCAL_PEERPID is unavailable).
+connection liveness if LOCAL_PEERPID is unavailable). On Windows the client
+presents the sibling `control.sock.token` credential on the connection; see
+Windows runtime notes.
 
 Run a generic wrapper as an adapter client for a supervised endpoint instead of
 embedding an endpoint:
@@ -390,8 +392,9 @@ the defaults match the design (`--restart-base 1s`, `--restart-max 60s`,
 ### Adapter socket protocol
 
 Adapters send one JSON object per line over the endpoint's adapter Unix socket
-(mode 0600, peer user id verified). The adapter socket protocol is frozen at
-version 1 (M6 part 1); its messages, reply shapes and rejection reasons are in
+(mode 0600, peer user id verified on Unix, socket token verified on Windows).
+The adapter socket protocol is frozen at version 1 (M6 part 1); its messages,
+reply shapes and rejection reasons are in
 [`docs/schema-v1.md`](docs/schema-v1.md). The first message must be `hello`:
 
 ```json
@@ -420,9 +423,11 @@ Rules:
 - `summary`, `work_items` and `operator` are validated, redacted at ingestion,
   and stored in the in-memory level-4 `sensitive` block
   (`conversation_summary`, `work_items`, `operator`).
-- The endpoint records the adapter's own PID from the kernel peer credentials
-  separately from the `agent_pid` announced in `hello`, so adapter death
-  (`unobserved` while the agent lives) and agent death (`gone`) stay distinct.
+- On Unix the endpoint records the adapter's own PID from the kernel peer
+  credentials separately from the `agent_pid` announced in `hello`, so adapter
+  death (`unobserved` while the agent lives) and agent death (`gone`) stay
+  distinct. On Windows the connection is authenticated with the adapter socket
+  token instead, and the adapter PID is not derived from peer credentials.
 - The client library in `internal/adapter` reconnects and sends `hello` again if
   the endpoint restarts.
 
@@ -490,17 +495,22 @@ The default runtime directory is `$XDG_RUNTIME_DIR/agentstatus` on Linux,
 falling back to `os.TempDir()/agentstatus-<uid>` (typically
 `$TMPDIR/agentstatus-<uid>`) when `XDG_RUNTIME_DIR` is unset. On macOS it is
 `/tmp/agentstatus-<uid>`: `/tmp` is a short alias for `/private/tmp`, and
-`sockaddr_un.sun_path` is limited to 104 bytes on macOS. It and every agent
-directory are mode 0700; sockets, state, PID and index files are mode 0600:
-owner only.
+`sockaddr_un.sun_path` is limited to 104 bytes on macOS. On Windows it falls
+back to `os.TempDir()/agentstatus-<uid>` where `os.Getuid()` is -1; pass an
+explicit short `--runtime-dir` under a protected directory on Windows. It and
+every agent directory are mode 0700; sockets, state, PID and index files are
+mode 0600: owner only on Unix. On Windows file modes do not set NTFS ACLs, so
+restrict the runtime directory ACL to the agent user as described under
+Windows runtime notes below; token credential files additionally receive their
+own verified owner-only DACL when they are created.
 
 If `<runtime-dir>/agents/<agent-id>/adapter.sock` would exceed the platform
-Unix socket path limit (103 usable bytes on macOS, 107 on Linux), the agent
-directory component is shortened deterministically to the first 8 characters
-of the id, `~`, and the first 16 hex digits of `SHA-256(agent-id)`, trimmed
-further only if the runtime directory itself leaves less room. Short ids keep
-`<agent-id>` as the directory name. Since `~` is not allowed in a validated
-agent id, shortened directories cannot collide with regular agent-id
+Unix socket path limit (103 usable bytes on macOS and Windows, 107 on Linux),
+the agent directory component is shortened deterministically to the first 8
+characters of the id, `~`, and the first 16 hex digits of `SHA-256(agent-id)`,
+trimmed further only if the runtime directory itself leaves less room. Short
+ids keep `<agent-id>` as the directory name. Since `~` is not allowed in a
+validated agent id, shortened directories cannot collide with regular agent-id
 directories; the full agent id remains in config, registration and identity
 files.
 
@@ -521,8 +531,15 @@ files.
 ```
 
 The index file is for local tooling only and is never served on the network.
-The control socket and adapter/status sockets check the peer user id and reject
-other users.
+The control socket and adapter/status sockets check the peer user identity and
+reject other users: uid on Linux and macOS, and a constant-time token handshake
+on Windows. On Windows each socket server also creates a sibling
+`<socket>.token` file while it runs (for example `control.sock.token`,
+`adapter.sock.token`, `status.sock.token`, and `events.sock.token`) and removes
+it when the server stops; on Windows the token file gets a protected DACL
+granting full access only to the current user SID, applied at file creation and
+verified before any token bytes are written, and creation fails closed if that
+cannot be done. Unix creates no token files.
 
 ## Redaction and the holder level (M3)
 
@@ -830,12 +847,166 @@ Example unit files are in `contrib/`:
 
 - `contrib/agentstatus-supervisor.service` (systemd)
 - `contrib/com.agentstatus.supervisor.plist` (launchd)
+- `contrib/agentstatus-supervisor-task.ps1` (Windows Task Scheduler helper)
 
 They use `KillMode=process` / non-cascading stop semantics so endpoints keep
 running when the supervisor stops and are re-adopted when it starts again.
 On macOS the launchd plist relies on the default `/tmp/agentstatus-<uid>`
 runtime directory. Do not pass a long `--runtime-dir` (for example under
 `$TMPDIR`/`/var/folders/...`), because Unix socket paths are capped at 104 bytes.
+
+## Windows runtime notes
+
+Windows 10 1803+ or Windows Server 2019+ is required because the local sockets
+use AF_UNIX. The supervisor, endpoints, adapters and sockets otherwise use the
+same commands and protocol as Unix.
+
+### Process identity and termination
+
+- `ProcessStartTime` opens the process with `PROCESS_QUERY_LIMITED_INFORMATION`
+  and returns the `GetProcessTimes` creation time as a decimal FILETIME token.
+  Comparing this token with the PID detects PID reuse for supervisor
+  registrations, endpoint adoption, adapter ingestion and started_at checks.
+- `ProcessAlive` and `ProcessMatches` require a recorded creation token, check
+  `GetExitCodeProcess` and use `WaitForSingleObject` to distinguish a live
+  process from one that exited with code 259 (`STILL_ACTIVE`). Access denied,
+  missing handles and every other inspection error fail closed (unknown/not
+  alive) rather than reporting the process gone.
+- CPU ticks come from the same `GetProcessTimes` kernel plus user times in
+  100-nanosecond units. Working-set RSS sampling is not implemented on Windows
+  and stays zero (unknown).
+- Stopping an endpoint or wrapper child uses `TerminateProcess` through
+  `os.Process.Kill`. Windows has no deliverable SIGTERM/SIGKILL and no Unix
+  process groups here, so termination covers only the direct process, not its
+  descendants. Stopping the supervisor leaves endpoints running for adoption
+  on the next start, as on Unix.
+
+### Local socket credentials
+
+On Windows `PeerCredentials` fails closed. AF_UNIX sockets expose only the
+peer PID through `WSAIoctl(SIO_AF_UNIX_GETPEERPID)`, and Windows provides no
+API that binds a process handle or token to the connecting socket. Reopening
+that numeric PID to read a user SID can race with PID reuse and authenticate
+an unrelated process, so no peer identity is derived from it. `Peer.SameUser`
+still compares user SIDs when a `Peer` carries one, and fails closed otherwise.
+
+Windows local socket servers instead use a connection-bound token credential:
+
+- Each socket server (supervisor control socket, endpoint adapter socket,
+  endpoint status socket, adapter-check temporary socket, and Hermes shim
+  event socket) generates a random 256-bit token at startup and writes it to a
+  sibling `<socket>.token` file next to the socket (for example
+  `<dir>/control.sock.token`, `<dir>/adapter.sock.token`,
+  `<dir>/status.sock.token`, `<dir>/events.sock.token`). The server writes the
+  new token atomically and removes the file when it stops. Each start generates
+  a new token, so tokens rotate on restart and any previous token stops
+  working. Token replacement and cleanup are serialized per path, and cleanup
+  removes the file only if it still contains that server's token, so an older
+  server cannot delete a replacement credential.
+- On Windows, the token file gets its own protected DACL granting full access
+  only to the current process user SID in its creation call, and that DACL is
+  verified before the token is written; any failure removes the token and
+  fails closed. Temporary socket directories created by adapter-check and the
+  Hermes shim event server are likewise created with the same protected
+  owner-only DACL. `os.Chmod` still does not set NTFS ACLs (it only controls
+  the read-only attribute), so AF_UNIX sockets and other runtime files rely on
+  the parent runtime directory ACL:
+  restrict the runtime directory to the agent user (optionally with
+  system/admin) as shown below, and do not place it in a shared or
+  world-writable directory. The protection boundary is other Windows users;
+  processes running as the same user (and administrators/SYSTEM) are trusted.
+- Clients on Windows (the `register` CLI, `run --register`,
+  `run --adapter-socket`, `adapter-check` adapter clients, Hermes endpoint and
+  shim clients, status snapshot/watch/attach readers, and the supervisor's
+  status probe) read the sibling token file for the target socket and present
+  the token as the first newline-terminated line of the connection before any
+  request, adapter hello, or event line.
+- The server reads that bounded first line and compares it with its token in
+  constant time. A missing, malformed, or wrong token is rejected and closed
+  before any request handler runs. Missing or unreadable token files fail
+  closed on the client side, and tokens are never logged.
+- Supervisor cleanup removes stale token files left next to dead endpoint
+  sockets after a crash; the next server start overwrites any stale file with
+  a fresh token either way.
+
+Behavior on Windows:
+
+- Supervisor control sockets, endpoint adapter and status sockets, the
+  adapter-check socket and the Hermes shim event socket authenticate with the
+  per-socket token instead of peer credentials.
+- Unsupported or unavailable peer identity never falls back to trusting a
+  numeric PID.
+
+Not checked on Windows:
+
+- UID/GID are not meaningful; there is no root/SYSTEM uid exception.
+- Elevation level, integrity level, logon session and group membership beyond
+  the user SID are not compared. Same-user processes are trusted, matching the
+  Unix model.
+- Unix file modes 0600/0700 are not enforced as NTFS ACLs by `os.Chmod` (it
+  only controls the read-only attribute on Windows). Sibling `.token`
+  credential files get their own protected owner-only DACL applied at creation
+  and verified before token bytes are written, and the temporary adapter-check
+  and Hermes event socket directories are created with the same owner-only
+  DACL. The AF_UNIX sockets and other runtime files still rely on the ACL of
+  their parent runtime directory, so put the runtime directory under a
+  per-user protected directory or set its ACL explicitly, for example:
+
+  ```powershell
+  New-Item -ItemType Directory -Force C:\agentstatus\runtime | Out-Null
+  icacls C:\agentstatus\runtime /inheritance:r `
+    /grant:r "$env:USERDOMAIN\$env:USERNAME:(OI)(CI)F" `
+    "SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F"
+  ```
+
+### Locks
+
+The supervisor `supervisor.lock` and endpoint `endpoint.lock` use
+`LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATE`). The kernel
+releases the lock when its handle closes, including after a crash, so a lock
+file left on disk no longer prevents a restart.
+
+### Run the supervisor persistently on Windows
+
+Start the supervisor from a Task Scheduler task rather than directly in an SSH
+session so it is not tied to the session. Run these steps once in an elevated
+PowerShell prompt (replace paths as needed):
+
+```powershell
+# 1. Install the binary and configuration in protected directories.
+New-Item -ItemType Directory -Force 'C:\Program Files\agentstatus' | Out-Null
+Copy-Item .\agentstatus.exe 'C:\Program Files\agentstatus\agentstatus.exe'
+New-Item -ItemType Directory -Force 'C:\ProgramData\agentstatus\agents' | Out-Null
+
+# 2. Create and restrict the runtime directory (short path for AF_UNIX).
+New-Item -ItemType Directory -Force 'C:\agentstatus\runtime' | Out-Null
+icacls 'C:\agentstatus\runtime' /inheritance:r `
+  /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" `
+  "SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F"
+
+# 3. Register an at-startup task that runs whether the user is logged on or
+#    not (S4U, no stored password) and keeps no execution time limit.
+$bin = 'C:\Program Files\agentstatus\agentstatus.exe'
+$args = 'supervise --config-dir "C:\ProgramData\agentstatus\agents" --runtime-dir "C:\agentstatus\runtime"'
+$action = New-ScheduledTaskAction -Execute $bin -Argument $args
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+  -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'agentstatus-supervisor' -Action $action `
+  -Trigger $trigger -Principal $principal -Settings $settings -Force
+Start-ScheduledTask -TaskName 'agentstatus-supervisor'
+```
+
+Alternatively, on a host where the user logs on interactively, run
+`contrib/agentstatus-supervisor-task.ps1` with `-AtLogon` (or without it in an
+elevated prompt for the at-startup S4U task) to register the same task.
+`Get-ScheduledTaskInfo -TaskName agentstatus-supervisor` and
+`Get-ScheduledTask -TaskName agentstatus-supervisor` show status; the endpoint
+logs are under `<runtime-dir>\agents\<agent-id>\endpoint.log`. To upgrade, stop
+the task (`Stop-ScheduledTask`), replace the binary, and start it again:
+endpoints keep running and are re-adopted when the supervisor restarts.
 
 ## Licence
 
