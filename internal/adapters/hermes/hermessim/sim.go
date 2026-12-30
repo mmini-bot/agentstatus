@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -153,7 +152,7 @@ func RunHelper() int {
 		time.Sleep(time.Duration(spec.ExitDelayMS) * time.Millisecond)
 	}
 	if spec.Signal > 0 {
-		_ = syscall.Kill(os.Getpid(), syscall.Signal(spec.Signal))
+		_ = signalSelf(spec.Signal)
 		time.Sleep(time.Second)
 	}
 	return spec.ExitCode

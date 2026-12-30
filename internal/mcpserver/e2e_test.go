@@ -484,12 +484,12 @@ func TestE2EStdioRoundTrip(t *testing.T) {
 		}
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			err := syscall.Kill(pid, 0)
+			err := testKill(pid, 0)
 			if errors.Is(err, syscall.ESRCH) {
 				break
 			}
 			if time.Now().After(deadline) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				_ = testKill(pid, syscall.SIGKILL)
 				t.Fatalf("child pid %d still alive after stdio termination", pid)
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -577,11 +577,11 @@ func TestE2EInterruptDuringStartupCleansUpChild(t *testing.T) {
 		}
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			if errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH) {
+			if errors.Is(testKill(childPID, 0), syscall.ESRCH) {
 				break
 			}
 			if time.Now().After(deadline) {
-				_ = syscall.Kill(childPID, syscall.SIGKILL)
+				_ = testKill(childPID, syscall.SIGKILL)
 				t.Fatalf("child pid %d left running after early interrupt", childPID)
 			}
 			time.Sleep(20 * time.Millisecond)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -137,6 +138,9 @@ func TestTopUsageDoesNotFail(t *testing.T) {
 }
 
 func TestRunStartupCleanupTimeoutIsTerminal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM is not delivered on Windows")
+	}
 	oldRun := adapterRun
 	oldOutcomeTimeout := startupOutcomeTimeout
 	oldCleanupTimeout := startupCleanupTimeout
@@ -189,7 +193,7 @@ func TestRunStartupCleanupTimeoutIsTerminal(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("adapter runner did not start")
 	}
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+	if err := testKill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatalf("sending SIGTERM: %v", err)
 	}
 	select {

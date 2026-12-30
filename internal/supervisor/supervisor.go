@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
@@ -1685,7 +1684,7 @@ func (s *Supervisor) manage(ctx context.Context, st *agentState) {
 func (s *Supervisor) terminateSpawned(st *agentState, cmd *exec.Cmd, waitCh <-chan error) {
 	if cmd != nil && cmd.Process != nil {
 		pid := cmd.Process.Pid
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		killProcessGroup(pid)
 		_ = cmd.Process.Kill()
 		select {
 		case <-waitCh:
@@ -1965,8 +1964,7 @@ func (s *Supervisor) stopVerifiedEndpoint(pid int, start string) {
 	if pid <= 0 || start == "" || !adapter.ProcessAlive(pid, start) {
 		return
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	_ = syscall.Kill(pid, syscall.SIGTERM)
+	terminateProcess(pid)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if !adapter.ProcessAlive(pid, start) {
@@ -1974,8 +1972,7 @@ func (s *Supervisor) stopVerifiedEndpoint(pid int, start string) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	killProcess(pid)
 	deadline = time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		if !adapter.ProcessAlive(pid, start) {

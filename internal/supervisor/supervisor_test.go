@@ -147,8 +147,8 @@ func writeStaticConfig(t *testing.T, dir string, reg map[string]any) {
 
 func killEndpointGroup(pid int) {
 	if pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		_ = testKill(-pid, syscall.SIGKILL)
+		_ = testKill(pid, syscall.SIGKILL)
 	}
 }
 
@@ -856,7 +856,7 @@ func TestSupervisorRestartsEndpointAfterNormalShutdown(t *testing.T) {
 	t.Cleanup(func() { killEndpointGroup(oldPID) })
 	// SIGTERM is a normal successful shutdown for the endpoint process, not
 	// retention expiry; the supervisor must restart the endpoint.
-	if err := syscall.Kill(oldPID, syscall.SIGTERM); err != nil {
+	if err := testKill(oldPID, syscall.SIGTERM); err != nil {
 		t.Fatalf("SIGTERM endpoint: %v", err)
 	}
 	waitUntil(t, 6*time.Second, "endpoint restarted", func() bool {
@@ -917,7 +917,7 @@ func TestSupervisorAdoptedEndpointSIGTERMRestartsNotRetires(t *testing.T) {
 		e, ok := s2.Index()["agent-adopt-term"]
 		return ok && e.Status == StatusRunning && e.PID == oldPID
 	})
-	if err := syscall.Kill(oldPID, syscall.SIGTERM); err != nil {
+	if err := testKill(oldPID, syscall.SIGTERM); err != nil {
 		t.Fatalf("SIGTERM adopted endpoint: %v", err)
 	}
 	waitUntil(t, 6*time.Second, "adopted endpoint replaced", func() bool {
