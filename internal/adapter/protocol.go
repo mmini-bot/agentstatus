@@ -74,6 +74,15 @@ type Hello struct {
 	AgentPID       int      `json:"agent_pid,omitempty"`
 	AgentStart     string   `json:"agent_start,omitempty"`
 	AgentStartedAt string   `json:"agent_started_at,omitempty"`
+	// Attach-mode observer additions (all optional; absent means parent mode).
+	Supervision          string `json:"supervision,omitempty"`
+	IdentitySource       string `json:"identity_source,omitempty"`
+	IdentityCorroborated *bool  `json:"identity_corroborated,omitempty"`
+	ObserverPID          int    `json:"observer_pid,omitempty"`
+	ObserverStartToken   string `json:"observer_start_token,omitempty"`
+	ObserverInstance     string `json:"observer_instance,omitempty"`
+	SessionSeq           int64  `json:"session_seq,omitempty"`
+	Generation           int64  `json:"generation,omitempty"`
 }
 
 // Heartbeat reports the adapter's view of the agent state.
@@ -82,6 +91,14 @@ type Heartbeat struct {
 	State           string `json:"state"`
 	LastOutputAt    string `json:"last_output_at,omitempty"`
 	LastCPUChangeAt string `json:"last_cpu_change_at,omitempty"`
+	// Attach-mode observer additions (all optional; absent means parent mode).
+	ShimConnected   *bool  `json:"shim_connected,omitempty"`
+	LastShimEventAt string `json:"last_shim_event_at,omitempty"`
+	EventsStale     *bool  `json:"events_stale,omitempty"`
+	Conflict        *bool  `json:"conflict,omitempty"`
+	ShimSession     string `json:"shim_session,omitempty"`
+	ShimSeq         *int64 `json:"shim_seq,omitempty"`
+	DroppedEvents   *int64 `json:"dropped_events,omitempty"`
 }
 
 // Progress reports the current progress phase and counters.
@@ -102,6 +119,17 @@ type Runtime struct {
 	RSSBytes       uint64 `json:"rss_bytes,omitempty"`
 	ExitCode       *int   `json:"exit_code,omitempty"`
 	Signal         *int   `json:"signal,omitempty"`
+	// Attach-mode observer additions (all optional; absent means parent mode).
+	Observation    string        `json:"observation,omitempty"`
+	IdentitySource string        `json:"identity_source,omitempty"`
+	ShimMissing    *bool         `json:"shim_missing,omitempty"`
+	ExitObserved   *ExitObserved `json:"exit_observed,omitempty"`
+}
+
+// ExitObserved reports how an attach-mode observer saw the bound harness exit.
+type ExitObserved struct {
+	At  string `json:"at"`
+	Via string `json:"via"`
 }
 
 // Summary carries the conversation summary text (capped at 2 KiB).
@@ -338,7 +366,9 @@ func checkUnknown(raw map[string]json.RawMessage, allowed ...string) *Reply {
 }
 
 func decodeHello(raw map[string]json.RawMessage) (Message, *Reply) {
-	if r := checkUnknown(raw, "type", "adapter", "version", "signals", "agent_pid", "agent_start", "agent_started_at"); r != nil {
+	if r := checkUnknown(raw, "type", "adapter", "version", "signals", "agent_pid", "agent_start", "agent_started_at",
+		"supervision", "identity_source", "identity_corroborated", "observer_pid",
+		"observer_start_token", "observer_instance", "session_seq", "generation"); r != nil {
 		return nil, r
 	}
 	var h Hello
@@ -379,6 +409,56 @@ func decodeHello(raw map[string]json.RawMessage) (Message, *Reply) {
 		return nil, &Reply{Rejected: []string{"hello.agent_pid"}, Reason: "must not be negative"}
 	} else {
 		h.AgentPID = int(v)
+	}
+	if v, r := optString(raw, "supervision", 16, "hello.supervision"); r != nil {
+		return nil, r
+	} else if v != "" && v != "parent" && v != "external" {
+		return nil, &Reply{Rejected: []string{"hello.supervision"}, Reason: "must be parent or external"}
+	} else {
+		h.Supervision = v
+	}
+	if v, r := optString(raw, "identity_source", 16, "hello.identity_source"); r != nil {
+		return nil, r
+	} else if v != "" && v != "spawn" && v != "peer_cred" && v != "supervisor" {
+		return nil, &Reply{Rejected: []string{"hello.identity_source"}, Reason: "must be spawn, peer_cred or supervisor"}
+	} else {
+		h.IdentitySource = v
+	}
+	if v, r := optBool(raw, "identity_corroborated", "hello.identity_corroborated"); r != nil {
+		return nil, r
+	} else if v != nil {
+		h.IdentityCorroborated = v
+	}
+	if v, r := optInt(raw, "observer_pid", "hello.observer_pid"); r != nil {
+		return nil, r
+	} else if v < 0 {
+		return nil, &Reply{Rejected: []string{"hello.observer_pid"}, Reason: "must not be negative"}
+	} else {
+		h.ObserverPID = int(v)
+	}
+	if v, r := optString(raw, "observer_start_token", MaxAgentStart, "hello.observer_start_token"); r != nil {
+		return nil, r
+	} else {
+		h.ObserverStartToken = v
+	}
+	if v, r := optString(raw, "observer_instance", 64, "hello.observer_instance"); r != nil {
+		return nil, r
+	} else {
+		h.ObserverInstance = v
+	}
+	if v, r := optInt(raw, "session_seq", "hello.session_seq"); r != nil {
+		return nil, r
+	} else if v < 0 {
+		return nil, &Reply{Rejected: []string{"hello.session_seq"}, Reason: "must not be negative"}
+	} else {
+		h.SessionSeq = v
+	}
+	if v, r := optInt(raw, "generation", "hello.generation"); r != nil {
+		return nil, r
+	} else if v < 0 {
+		return nil, &Reply{Rejected: []string{"hello.generation"}, Reason: "must not be negative"}
+	} else {
+		h.Generation = v
 	}
 	sigRaw, ok := raw["signals"]
 	if !ok {
@@ -421,7 +501,9 @@ func decodeHello(raw map[string]json.RawMessage) (Message, *Reply) {
 }
 
 func decodeHeartbeat(raw map[string]json.RawMessage) (Message, *Reply) {
-	if r := checkUnknown(raw, "type", "seq", "state", "last_output_at", "last_cpu_change_at"); r != nil {
+	if r := checkUnknown(raw, "type", "seq", "state", "last_output_at", "last_cpu_change_at",
+		"shim_connected", "last_shim_event_at", "events_stale", "conflict",
+		"shim_session", "shim_seq", "dropped_events"); r != nil {
 		return nil, r
 	}
 	var h Heartbeat
@@ -456,6 +538,48 @@ func decodeHeartbeat(raw map[string]json.RawMessage) (Message, *Reply) {
 		}
 		h.LastCPUChangeAt = v
 	}
+	if v, r := optBool(raw, "shim_connected", "heartbeat.shim_connected"); r != nil {
+		return nil, r
+	} else if v != nil {
+		h.ShimConnected = v
+	}
+	if v, r := optString(raw, "last_shim_event_at", MaxTimestampLength, "heartbeat.last_shim_event_at"); r != nil {
+		return nil, r
+	} else if v != "" {
+		if _, err := time.Parse(time.RFC3339, v); err != nil {
+			return nil, &Reply{Rejected: []string{"heartbeat.last_shim_event_at"}, Reason: "must be an RFC3339 timestamp"}
+		}
+		h.LastShimEventAt = v
+	}
+	if v, r := optBool(raw, "events_stale", "heartbeat.events_stale"); r != nil {
+		return nil, r
+	} else if v != nil {
+		h.EventsStale = v
+	}
+	if v, r := optBool(raw, "conflict", "heartbeat.conflict"); r != nil {
+		return nil, r
+	} else if v != nil {
+		h.Conflict = v
+	}
+	if v, r := optString(raw, "shim_session", 64, "heartbeat.shim_session"); r != nil {
+		return nil, r
+	} else {
+		h.ShimSession = v
+	}
+	if v, r := optInt(raw, "shim_seq", "heartbeat.shim_seq"); r != nil {
+		return nil, r
+	} else if v < 0 {
+		return nil, &Reply{Rejected: []string{"heartbeat.shim_seq"}, Reason: "must not be negative"}
+	} else if rawHas(raw, "shim_seq") {
+		h.ShimSeq = &v
+	}
+	if v, r := optInt(raw, "dropped_events", "heartbeat.dropped_events"); r != nil {
+		return nil, r
+	} else if v < 0 {
+		return nil, &Reply{Rejected: []string{"heartbeat.dropped_events"}, Reason: "must not be negative"}
+	} else if rawHas(raw, "dropped_events") {
+		h.DroppedEvents = &v
+	}
 	return &h, nil
 }
 
@@ -487,7 +611,8 @@ func decodeProgress(raw map[string]json.RawMessage) (Message, *Reply) {
 }
 
 func decodeRuntime(raw map[string]json.RawMessage) (Message, *Reply) {
-	if r := checkUnknown(raw, "type", "harness", "harness_version", "model", "host", "pid", "started_at", "rss_bytes", "exit_code", "signal"); r != nil {
+	if r := checkUnknown(raw, "type", "harness", "harness_version", "model", "host", "pid", "started_at", "rss_bytes", "exit_code", "signal",
+		"observation", "identity_source", "shim_missing", "exit_observed"); r != nil {
 		return nil, r
 	}
 	var rt Runtime
@@ -546,6 +671,37 @@ func decodeRuntime(raw map[string]json.RawMessage) (Message, *Reply) {
 		}
 		iv := int(v)
 		rt.Signal = &iv
+	}
+	if v, r := optString(raw, "observation", 16, "runtime.observation"); r != nil {
+		return nil, r
+	} else if v != "" && v != "full" && v != "liveness_only" {
+		return nil, &Reply{Rejected: []string{"runtime.observation"}, Reason: "must be full or liveness_only"}
+	} else {
+		rt.Observation = v
+	}
+	if v, r := optString(raw, "identity_source", 16, "runtime.identity_source"); r != nil {
+		return nil, r
+	} else if v != "" && v != "spawn" && v != "peer_cred" && v != "supervisor" {
+		return nil, &Reply{Rejected: []string{"runtime.identity_source"}, Reason: "must be spawn, peer_cred or supervisor"}
+	} else {
+		rt.IdentitySource = v
+	}
+	if v, r := optBool(raw, "shim_missing", "runtime.shim_missing"); r != nil {
+		return nil, r
+	} else if v != nil {
+		rt.ShimMissing = v
+	}
+	if rawExit, ok := raw["exit_observed"]; ok && !isJSONNull(rawExit) {
+		var eo ExitObserved
+		dec := json.NewDecoder(bytes.NewReader(rawExit))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&eo); err != nil || eo.At == "" || (eo.Via != "pidfd" && eo.Via != "kqueue" && eo.Via != "wait" && eo.Via != "poll") {
+			return nil, &Reply{Rejected: []string{"runtime.exit_observed"}, Reason: "must be an exit observation object"}
+		}
+		if _, err := time.Parse(time.RFC3339, eo.At); err != nil {
+			return nil, &Reply{Rejected: []string{"runtime.exit_observed"}, Reason: "must be an RFC3339 timestamp"}
+		}
+		rt.ExitObserved = &eo
 	}
 	return &rt, nil
 }
@@ -682,6 +838,23 @@ func optInt(raw map[string]json.RawMessage, key, path string) (int64, *Reply) {
 		return 0, &Reply{Rejected: []string{path}, Reason: "must be an integer"}
 	}
 	return v, nil
+}
+
+func rawHas(raw map[string]json.RawMessage, key string) bool {
+	valRaw, ok := raw[key]
+	return ok && !isJSONNull(valRaw)
+}
+
+func optBool(raw map[string]json.RawMessage, key, path string) (*bool, *Reply) {
+	valRaw, ok := raw[key]
+	if !ok || isJSONNull(valRaw) {
+		return nil, nil
+	}
+	var b bool
+	if err := json.Unmarshal(valRaw, &b); err != nil {
+		return nil, &Reply{Rejected: []string{path}, Reason: "must be a boolean"}
+	}
+	return &b, nil
 }
 
 func optUint(raw map[string]json.RawMessage, key, path string) (uint64, *Reply) {

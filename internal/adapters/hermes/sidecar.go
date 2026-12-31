@@ -73,10 +73,15 @@ type Sidecar struct {
 	log      *slog.Logger
 	activity *activityTracker
 	events   *shimServer
+	attach   *attachCore
 
 	adapterSocket string
 	wakeCh        chan struct{}
 	senderStop    chan struct{}
+
+	// attachAfterDrain is a test-only hook invoked after exit notices are
+	// drained and before the attach binding check. Nil in production.
+	attachAfterDrain func()
 
 	mu                   sync.Mutex
 	pid                  int

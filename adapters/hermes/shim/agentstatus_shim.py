@@ -5,10 +5,14 @@ lifecycle events over the sidecar's private Unix socket. Standard library only;
 never forwards messages, prompts, tool arguments, results or paths.
 """
 import errno
+import collections
 import hashlib
 import json
+import logging
 import os
+import select
 import socket
+import stat
 import sys
 import threading
 import time
@@ -170,7 +174,7 @@ def _reset_socket():
             pass
 
 
-def _send(data):
+def _send_parent(data):
     global _SOCK
     try:
         with _SEND_LOCK:
@@ -197,6 +201,463 @@ def _send(data):
                 _reset_socket()
     except Exception:
         _reset_socket()
+
+
+# ---- Attach mode (shim v1 over discovery) ---------------------------------
+
+_ATTACH_LOCK = threading.Lock()
+_ATTACH_COND = threading.Condition(_ATTACH_LOCK)
+_ATTACH_QUEUE = collections.deque()
+_ATTACH_DROPPED = 0
+_ATTACH_QUEUE_MAX = 1024
+_ATTACH_BACKOFF_MIN = 0.5
+_ATTACH_BACKOFF_MAX = 10.0
+_ATTACH_PING_INTERVAL = 5.0
+_ATTACH_HELLO_TIMEOUT = 5.0
+_ATTACH_THREAD = None
+_ATTACH_STOP = threading.Event()
+_ATTACH_PING_SEQ = 0
+_ATTACH_CONFIG_PATH = ""
+_ATTACH_STATE_ROOT = ""
+_ATTACH_LOGGED = {}
+_ATTACH_LOG_LOCK = threading.Lock()
+_ATTACH_MAX_LINE = 64 * 1024
+_ATTACH_HEX_DIGITS = set("0123456789abcdefABCDEF")
+
+
+def _attach_valid_token(token):
+    if not isinstance(token, str) or len(token) != 64:
+        return False
+    for ch in token:
+        if ch not in _ATTACH_HEX_DIGITS:
+            return False
+    return True
+
+
+def _attach_log(key, msg):
+    try:
+        now = time.monotonic()
+        with _ATTACH_LOG_LOCK:
+            last = _ATTACH_LOGGED.get(key, 0.0)
+            if now - last < 60.0:
+                return
+            _ATTACH_LOGGED[key] = now
+        logging.getLogger(__name__).warning("agentstatus shim: %s", msg)
+    except Exception:
+        pass
+
+
+def _attach_config_path():
+    if _ATTACH_CONFIG_PATH:
+        return _ATTACH_CONFIG_PATH
+    try:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "observer-shim.json")
+    except Exception:
+        return "observer-shim.json"
+
+
+def _attach_state_root():
+    if _ATTACH_STATE_ROOT:
+        return _ATTACH_STATE_ROOT
+    return _attach_state_root_dynamic()
+
+
+def _attach_state_root_dynamic():
+    override = os.environ.get("AGENTSTATUS_STATE_DIR", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            return os.path.join(local, "agentstatus")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "agentstatus")
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg:
+        return os.path.join(xdg, "agentstatus")
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "agentstatus")
+
+
+def _attach_owner_ok(st):
+    if sys.platform == "win32":
+        return True
+    try:
+        return st.st_uid == os.geteuid()
+    except Exception:
+        return False
+
+
+def _attach_read_private_file(path, owner_only=True):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("not a regular file")
+    if not _attach_owner_ok(st):
+        raise ValueError("foreign owner")
+    mode = stat.S_IMODE(st.st_mode)
+    if sys.platform != "win32":
+        if mode & 0o022:
+            raise ValueError("group/world writable")
+        if owner_only and mode & 0o077:
+            raise ValueError("not owner-only")
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _attach_read_config(path):
+    data = _attach_read_private_file(path, owner_only=True)
+    obj = json.loads(data.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("config is not an object")
+    protocol = obj.get("protocol", "shim-v1")
+    if protocol not in ("shim-v1", "shim_v1", "v1", 1):
+        raise ValueError("unsupported protocol")
+    agent_id = obj.get("agent_id")
+    token = obj.get("shim_token")
+    if not isinstance(agent_id, str) or not agent_id:
+        raise ValueError("missing agent_id")
+    if not isinstance(token, str) or not token:
+        raise ValueError("missing shim_token")
+    if not _attach_valid_token(token):
+        raise ValueError("shim_token must be 64 hex characters")
+    rendezvous = obj.get("observer_rendezvous", "")
+    if rendezvous is None:
+        rendezvous = ""
+    if not isinstance(rendezvous, str):
+        raise ValueError("invalid observer_rendezvous")
+    return {
+        "protocol": protocol,
+        "agent_id": agent_id,
+        "observer_rendezvous": rendezvous,
+        "shim_token": token,
+    }
+
+
+def _attach_check_socket(address):
+    if not isinstance(address, str) or not address:
+        raise ValueError("missing socket address")
+    st = os.lstat(address)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+        raise ValueError("address is not a socket")
+    if not _attach_owner_ok(st):
+        raise ValueError("socket foreign owner")
+    if sys.platform != "win32" and stat.S_IMODE(st.st_mode) & 0o077:
+        raise ValueError("socket accessible by group or others")
+    parent = os.path.dirname(address)
+    pst = os.lstat(parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        raise ValueError("socket parent is not a directory")
+    if not _attach_owner_ok(pst):
+        raise ValueError("socket parent foreign owner")
+    if sys.platform != "win32" and stat.S_IMODE(pst.st_mode) != 0o700:
+        raise ValueError("socket parent mode is not 0700")
+    return True
+
+
+def _attach_read_record(path, expected_agent=None):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("record is not a regular file")
+    if not _attach_owner_ok(st):
+        raise ValueError("record foreign owner")
+    if sys.platform != "win32":
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o022:
+            raise ValueError("record group/world writable")
+        if mode & 0o077:
+            raise ValueError("record not owner-only")
+    pst = os.lstat(os.path.dirname(path))
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        raise ValueError("record parent is not a directory")
+    if not _attach_owner_ok(pst):
+        raise ValueError("record parent foreign owner")
+    if sys.platform != "win32":
+        pmode = stat.S_IMODE(pst.st_mode)
+        if pmode & 0o022:
+            raise ValueError("record parent group/world writable")
+        if pmode & 0o077:
+            raise ValueError("record parent not owner-only")
+    data = _attach_read_private_file(path, owner_only=True)
+    obj = json.loads(data.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("record is not an object")
+    if obj.get("v") != 1:
+        raise ValueError("unsupported record version")
+    agent_id = obj.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        raise ValueError("missing record agent_id")
+    if expected_agent is not None and agent_id != expected_agent:
+        raise ValueError("record agent_id mismatch")
+    if obj.get("transport") != "unix":
+        raise ValueError("unsupported transport")
+    if obj.get("token_file") not in (None,):
+        raise ValueError("unexpected token_file")
+    address = obj.get("address")
+    _attach_check_socket(address)
+    return obj
+
+
+def _attach_record_from_config(cfg):
+    agent_id = cfg["agent_id"]
+    rdv = cfg.get("observer_rendezvous") or ""
+    candidates = []
+    if rdv:
+        rdv = os.path.expanduser(rdv)
+        if rdv.startswith("unix://"):
+            rdv = rdv[len("unix://"):]
+        elif rdv.startswith("unix:"):
+            rdv = rdv[len("unix:"):]
+        try:
+            rdv_st = os.lstat(rdv)
+        except OSError:
+            rdv_st = None
+        if rdv_st is None and rdv.endswith(".sock"):
+            _attach_check_socket(rdv)
+            return {"v": 1, "agent_id": agent_id, "transport": "unix", "address": rdv, "token_file": None}
+        if rdv_st is not None and stat.S_ISSOCK(rdv_st.st_mode):
+            _attach_check_socket(rdv)
+            return {"v": 1, "agent_id": agent_id, "transport": "unix", "address": rdv, "token_file": None}
+        if rdv_st is not None and stat.S_ISREG(rdv_st.st_mode):
+            candidates.append(rdv)
+        else:
+            candidates.extend([
+                os.path.join(rdv, "agents", agent_id, "observer.json"),
+                os.path.join(rdv, "observer.json"),
+                os.path.join(rdv, agent_id, "observer.json"),
+            ])
+    else:
+        candidates.append(os.path.join(_attach_state_root(), "agents", agent_id, "observer.json"))
+    for path in candidates:
+        if os.path.lexists(path):
+            return _attach_read_record(path, expected_agent=agent_id)
+    return None
+
+
+def _attach_scan_records():
+    agents_dir = os.path.join(_attach_state_root(), "agents")
+    out = []
+    try:
+        names = sorted(os.listdir(agents_dir))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(agents_dir, name, "observer.json")
+        if not os.path.lexists(path):
+            continue
+        try:
+            out.append(_attach_read_record(path))
+        except Exception as exc:
+            _attach_log("record:" + path, "rejected discovery record: %s" % (exc,))
+    return out
+
+
+def _attach_resolve_target():
+    path = _attach_config_path()
+    cfg = None
+    if os.path.lexists(path):
+        try:
+            cfg = _attach_read_config(path)
+        except Exception as exc:
+            _attach_log("config", "rejected shim config: %s" % (exc,))
+            return None
+    if cfg is not None:
+        try:
+            rec = _attach_record_from_config(cfg)
+        except Exception as exc:
+            _attach_log("record-config", "rejected discovery record: %s" % (exc,))
+            return None
+        if rec is None:
+            return None
+        return {
+            "address": rec["address"],
+            "agent_id": cfg["agent_id"],
+            "shim_token": cfg["shim_token"],
+            "via": "config",
+        }
+    records = _attach_scan_records()
+    if len(records) != 1:
+        if len(records) > 1:
+            _attach_log("scan-many", "multiple discovery records; staying idle")
+        elif len(records) == 0:
+            _attach_log("scan-none", "no discovery record; staying idle")
+        return None
+    rec = records[0]
+    token = os.environ.get("AGENTSTATUS_HERMES_SHIM_TOKEN", "")
+    if not _attach_valid_token(token):
+        _attach_log(
+            "scan-token",
+            "single discovery record found but AGENTSTATUS_HERMES_SHIM_TOKEN is not a 64-hex token; staying idle",
+        )
+        return None
+    return {
+        "address": rec["address"],
+        "agent_id": rec["agent_id"],
+        "shim_token": token,
+        "via": "scan",
+    }
+
+
+def _attach_backoff(attempt):
+    try:
+        attempt = max(0, int(attempt))
+    except Exception:
+        attempt = 0
+    delay = _ATTACH_BACKOFF_MIN * (2 ** min(attempt, 16))
+    if delay > _ATTACH_BACKOFF_MAX:
+        delay = _ATTACH_BACKOFF_MAX
+    return delay
+
+
+def _attach_read_line(sock, limit=_ATTACH_MAX_LINE):
+    buf = bytearray()
+    while len(buf) <= limit:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise OSError("connection closed")
+        if chunk == b"\n":
+            line = bytes(buf)
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            return line
+        buf.extend(chunk)
+    raise ValueError("line too long")
+
+
+def _attach_connect_once():
+    target = _attach_resolve_target()
+    if target is None:
+        return None
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(_ATTACH_HELLO_TIMEOUT)
+        sock.connect(target["address"])
+        hello = {
+            "type": "shim_hello",
+            "v": 1,
+            "agent_id": target["agent_id"],
+            "pid": os.getpid(),
+            "harness_version": _VERSION or "unknown",
+            "plugin_version": _SHIM_VERSION,
+            "shim_token": target["shim_token"],
+        }
+        line = json.dumps(hello, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+        sock.sendall(line)
+        reply = json.loads(_attach_read_line(sock).decode("utf-8"))
+        if not isinstance(reply, dict) or reply.get("type") != "shim_welcome" or reply.get("v") != 1:
+            reason = reply.get("reason", "rejected") if isinstance(reply, dict) else "invalid"
+            _attach_log("welcome", "observer rejected shim hello: %s" % (reason,))
+            sock.close()
+            return None
+        sock.settimeout(2.0)
+        return sock
+    except Exception as exc:
+        _attach_log("connect", "attach connection failed: %s" % (exc,))
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        return None
+
+
+def _attach_next_event(timeout):
+    with _ATTACH_COND:
+        if not _ATTACH_QUEUE:
+            _ATTACH_COND.wait(timeout)
+        if _ATTACH_QUEUE:
+            return _ATTACH_QUEUE.popleft()
+    return None
+
+
+def _attach_worker():
+    global _ATTACH_PING_SEQ
+    attempt = 0
+    while not _ATTACH_STOP.is_set():
+        try:
+            sock = _attach_connect_once()
+            if sock is None:
+                delay = _attach_backoff(attempt)
+                attempt = min(attempt + 1, 16)
+                _ATTACH_STOP.wait(delay)
+                continue
+            attempt = 0
+            next_ping = time.monotonic() + _ATTACH_PING_INTERVAL
+            while not _ATTACH_STOP.is_set():
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0)
+                except Exception:
+                    break
+                if readable:
+                    try:
+                        data = sock.recv(4096)
+                    except Exception:
+                        break
+                    if not data:
+                        break
+                now = time.monotonic()
+                if now >= next_ping:
+                    _ATTACH_PING_SEQ += 1
+                    ping = {"type": "shim_ping", "seq": _ATTACH_PING_SEQ}
+                    if _ATTACH_DROPPED > 0:
+                        ping["dropped"] = _ATTACH_DROPPED
+                    line = json.dumps(ping, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+                    try:
+                        sock.sendall(line)
+                    except Exception:
+                        break
+                    next_ping = now + _ATTACH_PING_INTERVAL
+                    continue
+                wait_for = max(0.0, min(next_ping - now, 0.25))
+                item = _attach_next_event(wait_for)
+                if item is not None:
+                    try:
+                        sock.sendall(item)
+                    except Exception:
+                        break
+            try:
+                sock.close()
+            except Exception:
+                pass
+            delay = _attach_backoff(attempt)
+            attempt = min(attempt + 1, 16)
+            _ATTACH_STOP.wait(delay)
+        except Exception as exc:
+            _attach_log("worker", "attach worker error: %s" % (exc,))
+            _ATTACH_STOP.wait(_attach_backoff(attempt))
+            attempt = min(attempt + 1, 16)
+
+
+def _attach_ensure_worker_locked():
+    global _ATTACH_THREAD
+    if _ATTACH_THREAD is not None and _ATTACH_THREAD.is_alive():
+        return
+    if _ATTACH_THREAD is not None and _ATTACH_STOP.is_set():
+        return
+    _ATTACH_THREAD = threading.Thread(target=_attach_worker, name="agentstatus-attach", daemon=True)
+    _ATTACH_THREAD.start()
+
+
+def _attach_enqueue(data):
+    global _ATTACH_DROPPED
+    try:
+        if not data.endswith(b"\n"):
+            data = data + b"\n"
+        with _ATTACH_COND:
+            if len(_ATTACH_QUEUE) >= _ATTACH_QUEUE_MAX:
+                _ATTACH_QUEUE.popleft()
+                _ATTACH_DROPPED += 1
+            _ATTACH_QUEUE.append(data)
+            _attach_ensure_worker_locked()
+            _ATTACH_COND.notify()
+    except Exception:
+        pass
+
+
+def _send(data):
+    if os.environ.get("AGENTSTATUS_HERMES_EVENTS", ""):
+        _send_parent(data)
+    else:
+        _attach_enqueue(data)
 
 
 def _emit(ev, **fields):
@@ -623,4 +1084,5 @@ def _on_subagent_stop(ctx, event):
 
 _VERSION = _version()
 _MODE = _detect_mode(None, None)
+_ATTACH_STATE_ROOT = _attach_state_root_dynamic()
 _emit("shim_hello", harness_version=_VERSION, shim_version=_SHIM_VERSION, mode=_MODE)

@@ -1,0 +1,8 @@
+{"type":"hello","adapter":"hermes-agent","version":"0.1.0","signals":["heartbeat","process","progress","runtime"],"agent_pid":123,"agent_start":"tok-parent","agent_started_at":"2026-01-01T00:00:00Z"}
+{"type":"runtime","harness":"hermes-agent","host":"fixture-host","pid":123,"started_at":"2026-01-01T00:00:00Z"}
+{"type":"heartbeat","seq":1,"state":"idle","last_output_at":"2026-01-01T00:00:00Z","last_cpu_change_at":"2026-01-01T00:00:00Z"}
+{"type":"progress","phase":"idle","step":0}
+{"type":"runtime","harness_version":"1.0.6"}
+{"type":"runtime","model":"model-a"}
+{"type":"heartbeat","seq":2,"state":"idle","last_output_at":"2026-01-01T00:00:00Z","last_cpu_change_at":"2026-01-01T00:00:00Z"}
+{"type":"runtime","exit_code":0}

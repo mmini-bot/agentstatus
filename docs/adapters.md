@@ -187,6 +187,14 @@ Mandatory first message on every connection. It declares the adapter identity an
 | `agent_pid` | integer | no | integer >= 0 | `runtime.pid` | runtime (3) | must match the monitored process |
 | `agent_start` | string | no | 128 bytes | `availability.process` | progress (2) | process start-time token; no secrets or control characters |
 | `agent_started_at` | string | no | 64 bytes | `runtime.started_at` | runtime (3) | RFC 3339 timestamp |
+| `supervision` | string | no |  | - | - | optional attach-mode member; absent means parent |
+| `identity_source` | string | no |  | - | - | optional attach-mode identity source |
+| `identity_corroborated` | bool | no |  | - | - | optional attach-mode corroboration flag |
+| `observer_pid` | integer | no | integer >= 0 | - | - | optional attach-mode observer process id |
+| `observer_start_token` | string | no | 128 bytes | - | - | optional attach-mode observer start token |
+| `observer_instance` | string | no |  | - | - | optional attach-mode observer instance |
+| `session_seq` | integer | no | integer >= 0 | - | - | optional attach-mode hello sequence |
+| `generation` | integer | no | integer >= 0 | - | - | optional attach-mode identity generation |
 
 ### `heartbeat`
 
@@ -200,6 +208,13 @@ Declared signal: `heartbeat`.
 | `state` | string | yes | 16 bytes | `availability.effective` | presence (1) | busy or idle |
 | `last_output_at` | string | no | 64 bytes | `availability.hang_suspected` | progress (2) | RFC 3339 timestamp; generic-wrapper activity evidence |
 | `last_cpu_change_at` | string | no | 64 bytes | `availability.hang_suspected` | progress (2) | RFC 3339 timestamp; generic-wrapper activity evidence |
+| `shim_connected` | bool | no |  | - | - | optional attach-mode shim connection flag |
+| `last_shim_event_at` | string | no | 64 bytes | - | - | optional attach-mode shim activity timestamp |
+| `events_stale` | bool | no |  | - | - | optional attach-mode stale shim activity flag |
+| `conflict` | bool | no |  | - | - | optional attach-mode conflict flag |
+| `shim_session` | string | no |  | - | - | optional attach-mode shim session nonce |
+| `shim_seq` | integer | no | integer >= 0 | - | - | optional attach-mode shim ping sequence |
+| `dropped_events` | integer | no | integer >= 0 | - | - | optional attach-mode dropped shim event count |
 
 ### `progress`
 
@@ -230,6 +245,10 @@ Declared signal: `runtime`.
 | `rss_bytes` | integer | no | unsigned integer | `runtime.rss_bytes` | runtime (3) | volatile; excluded from notification change keys |
 | `exit_code` | integer | no | 32-bit integer | `runtime.exit_code` | runtime (3) |  |
 | `signal` | integer | no | integer 0..2147483647 | `runtime.signal` | runtime (3) |  |
+| `observation` | string | no |  | - | - | optional attach-mode observation mode |
+| `identity_source` | string | no |  | - | - | optional attach-mode identity source update |
+| `shim_missing` | bool | no |  | - | - | optional attach-mode shim missing flag |
+| `exit_observed` | adapter.ExitObserved | no |  | - | - | optional attach-mode observed exit |
 
 ### `summary`
 

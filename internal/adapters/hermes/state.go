@@ -255,6 +255,12 @@ func latestTime(a, b time.Time) time.Time {
 // ingestLine parses, counts and applies one shim event line.
 func (s *Sidecar) ingestLine(line []byte, now time.Time) {
 	ev, result := DecodeEventLine(line)
+	s.ingestDecoded(ev, result, now)
+}
+
+// ingestDecoded counts and applies an already validated event decode result.
+// Callers that fence event commits check the result before refreshing activity.
+func (s *Sidecar) ingestDecoded(ev Event, result EventDecodeResult, now time.Time) {
 	s.mu.Lock()
 	switch result {
 	case EventMalformed:

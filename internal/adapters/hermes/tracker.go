@@ -17,6 +17,13 @@ func newActivityTracker(start time.Time) *activityTracker {
 	return &activityTracker{lastOutput: start, lastCPU: start}
 }
 
+func (a *activityTracker) reset(at time.Time) {
+	a.mu.Lock()
+	a.lastOutput = at
+	a.lastCPU = at
+	a.mu.Unlock()
+}
+
 func (a *activityTracker) recordOutput(n int, at time.Time) {
 	if n <= 0 {
 		return

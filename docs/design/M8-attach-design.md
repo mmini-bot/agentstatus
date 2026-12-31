@@ -18,7 +18,7 @@ Today the sidecar is the harness's parent. That stops working once the harness's
 - The Python shim does not get an address from the parent environment any more. It finds the observer through a **discovery record** at a well-known per-user path, keyed by agent id.
 - Process identity (pid + start token) comes from the **OS**. That means peer credentials on the shim connection, or the loopback TCP owner table on Windows. It is checked against the **native supervisor** (systemd cgroup, launchd job pid, Windows image path). It is re-verified with the existing start-token function. The shim's own claim is never trusted alone.
 - If the shim is missing (for example, a harness upgrade dropped the plugin), the observer still reports liveness from the supervisor in a degraded `liveness_only` mode. It does not report "gone".
-- Every adapter-protocol change is an additive optional member of v1. An old endpoint still works with the new observer, because the parent-mode sidecar already pins a pid that is not its own.
+- Every adapter-protocol change is an additive optional member of v1. The pre-M8 endpoint decoder is strict and rejects the new members, so **attach mode requires an upgraded endpoint** (Q1); parent mode is byte-identical and keeps working with an old endpoint. Endpoint decoder tolerance ships in the next slice.
 
 Estimated effort for one engineer is 4-5 days (section 8.4). Standard library only: Go `syscall`/`os/exec` and Python `socket`/`json`/`threading`.
 
@@ -156,7 +156,7 @@ On Windows: `"transport":"tcp","address":"127.0.0.1:53122","token_file":"...\\ev
 **How the shim learns its agent id**, in precedence order:
 1. `<SVC>_EVENT_SOCKET` and `<SVC>_AGENT_ID` from the environment, if present. This is the old parent mode, kept as is.
 2. The plugin's own settings file, `observer-shim.json` in the plugin's data/config directory provided by the plugin SDK: `{"agent_id":"ID"}`. Our installer writes it. It is plugin user data, not harness source.
-3. Fallback: scan `.../agents/*/observer.json`. Use it only if exactly one record exists. Otherwise log once and stay idle.
+3. Fallback: scan `.../agents/*/observer.json`. Use it only if exactly one record exists. The single-record fallback also requires `AGENTSTATUS_HERMES_SHIM_TOKEN` to be set to the 64-hex shim token; otherwise the shim stays idle and logs once. If multiple records exist, log once and stay idle.
 
 **Shim checks before connecting** (fail closed, no connect):
 - The record and its directory are owned by the current uid and are not group/world writable. Skipped on Windows, where `%LOCALAPPDATA%` ACLs apply.
@@ -311,7 +311,7 @@ optional nested `observer` object (`id`, `instance`, `generation`, `pid`,
 `shim_connected`, `last_control_at`) fed by the control socket (section 2.6.4).
 
 **Why this stays compatible**
-- In parent mode the sidecar already sends a hello pinning a pid that is *not* its own (the child's). The endpoint already accepts "adapter pins another process and verifies its start token". An attach-mode hello is the same message with the same verification. An **old endpoint** therefore works with the new observer. It ignores the unknown members (to be checked, Q1) and loses only the observer-down grace from 2.6.3.
+- In parent mode the sidecar already sends a hello pinning a pid that is *not* its own (the child's). The endpoint already accepts "adapter pins another process and verifies its start token". An attach-mode hello is the same message with the same verification, but it carries the new optional members. Q1 is resolved: the pre-M8 endpoint decoder uses strict unknown-member allowlists for hello, heartbeat and runtime and rejects them. Attach mode therefore requires an upgraded endpoint; endpoint decoder tolerance ships in the next slice, and parent mode remains byte-identical for old endpoints.
 - A **new endpoint** treats a hello without `supervision` as parent mode, with exactly today's semantics.
 - No existing member changes meaning, and no existing enum value is added to or reused. New information lives in new members only, so v1 snapshot consumers that switch on `state` behave as before.
 
@@ -489,7 +489,7 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 
 | # | Question | Recommended default |
 |---|---|---|
-| Q1 | Does the current endpoint decoder tolerate unknown members (no `DisallowUnknownFields`)? | Verify first. If it does not, ship endpoint tolerance in the same release and gate the new members behind an `attach` flag in the observer until the endpoint is upgraded |
+| Q1 | Does the current endpoint decoder tolerate unknown members (no `DisallowUnknownFields`)? | **Resolved: no.** The pre-M8 decoder rejects unknown hello/heartbeat/runtime members (verified against an unmodified copy of the previous decoder). Attach mode requires an upgraded endpoint; endpoint decoder tolerance ships in the next slice. Parent mode output is byte-identical and does not use the new members |
 | Q2 | Should attach mode require elastic mode on the endpoint, or should the endpoint enable elastic automatically for `supervision:"external"`? | Enable automatically for external supervision only. Parent mode is unchanged |
 | Q3 | Where is the plugin installed so that harness upgrades do not wipe it (user plugin dir vs harness venv)? | User-level plugin dir if the SDK supports one. Otherwise accept `shim_missing` plus a `sidecar doctor` reinstall hint |
 | Q4 | On Windows, loopback TCP + token, or a named pipe with an owner-only DACL and `GetNamedPipeClientProcessId`? | TCP + token now (Python stdlib friendly, small Go code). Named pipe as a later hardening item |

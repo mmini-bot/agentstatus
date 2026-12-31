@@ -7,6 +7,30 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
+## Unreleased
+
+- Attach-mode design (docs/design/M8-attach-design.md): the adapter can observe
+  an externally supervised harness as a sibling observer service instead of
+  wrapping its service definition. Slice 1 (Unix core):
+  - new adapter `attach` subcommand: runtime dir, atomic owner-only discovery
+    record, short event socket path with permission checks, single-instance
+    lock, observer state file with generation counter, OS peer-pid verification,
+    start-token double read bracketing the shim handshake, binding/reconnect/
+    conflict/exit rules, 1s polling exit detection;
+  - additive optional adapter-v1 members on hello/heartbeat (supervision,
+    identity_source, observer_pid/start_token/instance, session_seq, generation,
+    shim_connected, events_stale, conflict, shim_session/seq, dropped_events);
+    parent mode output is byte-identical (fixture-tested);
+  - Python shim dual mode: parent env path or install-time plugin config
+    (shim_token, rendezvous) with reconnect backoff, 5s ping and a bounded
+    non-blocking queue; single-record fallback requires the shim token env;
+  - golden compatibility test with an unmodified previous decoder proves the
+    pre-M8 endpoint rejects the new members (attach mode requires an upgraded
+    endpoint; decoder tolerance ships in slice 2);
+  - tests: state machine rows, forged pid/wrong token/missing hello/oversized
+    frame/handshake timeout/zombie rejections, exit-after-drain interleaving,
+    old-connection disconnect fencing, parent-sender fixture.
+
 ## 1.0.4
 
 - Windows Hermes shim transport: CPython on Windows has no `socket.AF_UNIX`

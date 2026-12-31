@@ -68,6 +68,8 @@ func hermesCLIWithIO(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case "install-shim":
 			return hermesInstallShimCLI(args[1:], stdout, stderr)
+		case "attach":
+			return hermesAttachCLI(args[1:], stdout, stderr)
 		case "help", "-h", "--help":
 			printHermesUsage(stdout)
 			return 0
@@ -238,6 +240,7 @@ func hermesCLIWithIO(args []string, stdout, stderr io.Writer) int {
 
 func printHermesUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: agentstatus adapter hermes [flags] -- <hermes command> [args...]
+       agentstatus adapter hermes attach --agent-id ID --adapter-socket PATH --runtime-dir DIR --shim-token-file PATH [--state-dir DIR]
        agentstatus adapter hermes print-shim
        agentstatus adapter hermes install-shim --dir DIR
 

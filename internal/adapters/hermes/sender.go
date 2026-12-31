@@ -27,10 +27,15 @@ type sender struct {
 	lastStep         int64
 	forceProgress    bool
 
-	runtimeBaseSent bool
-	triedVersion    string
-	triedModel      string
-	rejectedRuntime map[string]string
+	runtimeBaseSent  bool
+	triedVersion     string
+	triedModel       string
+	triedSource      string
+	triedObservation string
+	rejectedRuntime  map[string]string
+
+	attachPinned    AttachIdentity
+	hasAttachPinned bool
 
 	rejectedPhases   map[string]bool
 	rejectedOperator string
@@ -305,6 +310,9 @@ func isSchemaReason(reason string) bool {
 }
 
 func (ss *sender) maybeSendRuntime(now time.Time) (bool, error) {
+	if ss.s.attach != nil {
+		return ss.maybeSendAttachRuntime(now)
+	}
 	s := ss.s
 	harnessVersion, model := s.RuntimeSnapshotPair()
 	if !validVersionIdentifier(harnessVersion) {
@@ -473,6 +481,9 @@ func (ss *sender) maybeSendProgress(now time.Time) (bool, error) {
 }
 
 func (ss *sender) maybeSendHeartbeat(now time.Time) (bool, error) {
+	if ss.s.attach != nil {
+		return ss.maybeSendAttachHeartbeat(now)
+	}
 	if !ss.lastHB.IsZero() && now.Sub(ss.lastHB) < ss.s.cfg.HeartbeatInterval {
 		return false, nil
 	}
