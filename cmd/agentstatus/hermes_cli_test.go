@@ -71,8 +71,12 @@ func TestHermesInstallShimWritesFilesRefusesOverwriteAndKeepsConfig(t *testing.T
 		t.Fatalf("installed manifest differs from embedded manifest")
 	}
 	manifestText := string(manifest)
-	if strings.Contains(manifestText, "entrypoint:") || strings.Contains(manifestText, "module:") || strings.Contains(manifestText, "hooks:") {
+	if strings.Contains(manifestText, "entrypoint:") || strings.Contains(manifestText, "module:") ||
+		strings.Contains(manifestText, "\nhooks:") || strings.HasPrefix(manifestText, "hooks:") {
 		t.Fatalf("installed manifest contains unverified fields: %q", manifestText)
+	}
+	if !strings.Contains(manifestText, "provides_hooks:") {
+		t.Fatalf("installed manifest missing declared provides_hooks: %q", manifestText)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "agentstatus_shim.py")); !os.IsNotExist(err) {
 		t.Fatalf("installer wrote unverified agentstatus_shim.py: %v", err)
