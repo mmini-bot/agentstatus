@@ -30,13 +30,14 @@ type Endpoint struct {
 	layout Layout
 	logger *slog.Logger
 
-	store      *endpoint.Store
-	svc        *mcpserver.Service
-	httpServer *http.Server
-	httpLn     net.Listener
-	adapterSrv *adapter.Server
-	statusSrv  *statusServer
-	lockFile   *os.File
+	store       *endpoint.Store
+	svc         *mcpserver.Service
+	httpServer  *http.Server
+	httpLn      net.Listener
+	adapterSrv  *adapter.Server
+	observerSrv *observerControlServer
+	statusSrv   *statusServer
+	lockFile    *os.File
 
 	addr string
 	tls  bool
@@ -156,6 +157,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		Harness:         cfg.Harness,
 		Host:            configuredHost,
 		Retention:       cfg.Retention.Std(),
+		ObserverGrace:   cfg.ObserverGrace.Std(),
 	})
 
 	configuredPID := cfg.AgentPID
@@ -323,7 +325,7 @@ func Start(parent context.Context, cfg Config, logger *slog.Logger) (*Endpoint, 
 		cancel:       cancel,
 		done:         make(chan struct{}),
 		now:          time.Now,
-		ingest:       adapter.NewIngest(adapter.IngestConfig{Store: store, AgentPID: cfg.AgentPID, AgentStart: cfg.AgentStart, StartedAtFixed: startedAtFixed, ReattachOnGone: cfg.ReattachOnGone}),
+		ingest:       adapter.NewIngest(adapter.IngestConfig{Store: store, AgentPID: cfg.AgentPID, AgentStart: cfg.AgentStart, StartedAtFixed: startedAtFixed, ReattachOnGone: cfg.ReattachOnGone, ObserverGrace: cfg.ObserverGrace.Std()}),
 		reloadPolicy: reloadPolicy,
 		tls:          transport.tlsEnabled,
 	}
@@ -465,20 +467,40 @@ func (e *Endpoint) setErr(err error) {
 }
 
 func (e *Endpoint) startSockets() error {
+	closeStarted := func() {
+		if e.adapterSrv != nil {
+			_ = e.adapterSrv.Close()
+			e.adapterSrv = nil
+		}
+		if e.observerSrv != nil {
+			_ = e.observerSrv.Close()
+			e.observerSrv = nil
+		}
+	}
 	if e.cfg.AdapterSocket != "" {
 		e.adapterSrv = adapter.NewServer(e.cfg.AdapterSocket, e, e.logger)
 		if err := e.adapterSrv.Start(); err != nil {
 			return fmt.Errorf("adapter socket: %w", err)
 		}
 	}
+	if e.cfg.ObserverSocket != "" {
+		s, err := startObserverControlServer(e.cfg.ObserverSocket, e.cfg.AgentID, e.store, e.logger, e.cfg.observerPeerCredentials)
+		if err != nil {
+			if e.cfg.ObserverSocketRequired {
+				closeStarted()
+				return fmt.Errorf("observer control socket: %w", err)
+			}
+			if e.logger != nil {
+				e.logger.Warn("observer control socket unavailable; continuing without it", "path", e.cfg.ObserverSocket, "error", err)
+			}
+		} else {
+			e.observerSrv = s
+		}
+	}
 	if e.cfg.StatusSocket != "" {
 		s, err := startStatusServer(e.cfg.StatusSocket, e.store, e.logger, e.cfg.IsRosterBackend())
 		if err != nil {
-			if e.adapterSrv != nil {
-				if cerr := e.adapterSrv.Close(); cerr != nil {
-					return errors.Join(fmt.Errorf("status socket: %w", err), cerr)
-				}
-			}
+			closeStarted()
 			return fmt.Errorf("status socket: %w", err)
 		}
 		e.statusSrv = s
@@ -538,6 +560,11 @@ func (e *Endpoint) closeListeners() {
 			e.logger.Warn("closing adapter socket failed", "error", err)
 		}
 	}
+	if e.observerSrv != nil {
+		if err := e.observerSrv.Close(); err != nil && e.logger != nil {
+			e.logger.Warn("closing observer control socket failed", "error", err)
+		}
+	}
 	if e.statusSrv != nil {
 		if err := e.statusSrv.Close(); err != nil && e.logger != nil {
 			e.logger.Warn("closing status socket failed", "error", err)
@@ -587,6 +614,11 @@ func (e *Endpoint) runLoop() {
 		case now := <-processTicker.C:
 			e.checkProcess(now)
 		case now := <-tick.C:
+			goneBefore, _ := e.store.IsGone()
+			e.ingest.CheckObserverGrace(now)
+			if goneAfter, _ := e.store.IsGone(); !goneBefore && goneAfter {
+				e.persistState(0, false)
+			}
 			e.persistState(persistInterval, false)
 			if goneAt, expired := e.store.ExpireRetention(now); expired {
 				if err := writeFileAtomic(e.layout.RetentionMarker, []byte(endpoint.FormatTime(now)+"\n"), 0o600); err != nil {
@@ -737,7 +769,12 @@ func (e *Endpoint) OnAdapterProgress(peer adapter.Peer, msg *adapter.Progress, a
 
 // OnAdapterRuntime implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterRuntime(peer adapter.Peer, msg *adapter.Runtime, at time.Time) error {
-	return e.ingest.OnAdapterRuntime(peer, msg, at)
+	goneBefore, _ := e.store.IsGone()
+	err := e.ingest.OnAdapterRuntime(peer, msg, at)
+	if goneAfter, _ := e.store.IsGone(); !goneBefore && goneAfter {
+		e.persistState(0, false)
+	}
+	return err
 }
 
 // OnAdapterSummary implements adapter.MessageSink.
@@ -757,7 +794,11 @@ func (e *Endpoint) OnAdapterOperator(peer adapter.Peer, msg *adapter.Operator, a
 
 // OnAdapterDisconnect implements adapter.MessageSink.
 func (e *Endpoint) OnAdapterDisconnect(peer adapter.Peer) {
+	goneBefore, _ := e.store.IsGone()
 	e.ingest.OnAdapterDisconnect(peer)
+	if goneAfter, _ := e.store.IsGone(); !goneBefore && goneAfter {
+		e.persistState(0, false)
+	}
 }
 
 // Run starts an endpoint and blocks until it exits, serving stdio too when the

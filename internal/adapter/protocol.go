@@ -79,10 +79,13 @@ type Hello struct {
 	IdentitySource       string `json:"identity_source,omitempty"`
 	IdentityCorroborated *bool  `json:"identity_corroborated,omitempty"`
 	ObserverPID          int    `json:"observer_pid,omitempty"`
-	ObserverStartToken   string `json:"observer_start_token,omitempty"`
-	ObserverInstance     string `json:"observer_instance,omitempty"`
-	SessionSeq           int64  `json:"session_seq,omitempty"`
-	Generation           int64  `json:"generation,omitempty"`
+	// ObserverPIDSet reports that observer_pid was explicitly present on the
+	// wire, so an explicit zero is distinguishable from an absent member.
+	ObserverPIDSet     bool   `json:"-"`
+	ObserverStartToken string `json:"observer_start_token,omitempty"`
+	ObserverInstance   string `json:"observer_instance,omitempty"`
+	SessionSeq         int64  `json:"session_seq,omitempty"`
+	Generation         int64  `json:"generation,omitempty"`
 }
 
 // Heartbeat reports the adapter's view of the agent state.
@@ -433,8 +436,11 @@ func decodeHello(raw map[string]json.RawMessage) (Message, *Reply) {
 		return nil, r
 	} else if v < 0 {
 		return nil, &Reply{Rejected: []string{"hello.observer_pid"}, Reason: "must not be negative"}
+	} else if rawHas(raw, "observer_pid") && v == 0 {
+		return nil, &Reply{Rejected: []string{"hello.observer_pid"}, Reason: "must be positive"}
 	} else {
 		h.ObserverPID = int(v)
+		h.ObserverPIDSet = rawHas(raw, "observer_pid")
 	}
 	if v, r := optString(raw, "observer_start_token", MaxAgentStart, "hello.observer_start_token"); r != nil {
 		return nil, r

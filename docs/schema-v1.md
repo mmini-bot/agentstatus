@@ -602,6 +602,10 @@ These happen in the shared ingestion validator after schema decoding.
 | `cannot confirm monitored process is gone for re-attach` | `["hello.agent_pid"]` | whole `hello` | An elastic re-attach candidate is presented while the old identity observation is unknown or unverifiable. |
 | `new agent process is not alive for re-attach` | `["hello.agent_pid"]` | whole `hello` | Elastic re-attach names a PID or token confirmed gone. |
 | `re-attach not allowed after retention expired` | `["hello.agent_pid"]` | whole `hello` | Hello races shutdown after the retention marker is written (or the retention period has elapsed). |
+| `identity_conflict` | `["hello.agent_pid"]` | whole `hello` | An external-supervision hello presents a different harness identity while the current identity still verifies live. |
+| `duplicate hello` | `["hello"]` | whole `hello` | An external-supervision hello arrives for an already-active healthy adapter connection. |
+| `observer_pid does not match peer` | `["hello.observer_pid"]` | whole `hello` | An external-supervision hello declares `observer_pid` that differs from the adapter connection's OS peer pid. |
+| `cannot verify observer process identity` | `["hello.observer_start_token"]` | whole `hello` | An external-supervision hello's `observer_pid` and `observer_start_token` do not verify as a live process. |
 | `does not match verified process identity` | `["runtime.pid"]` or `["runtime.started_at"]` | whole `runtime` | Runtime identity fields disagree with the verified process identity. |
 | `does not match recorded exit metadata` | exit metadata path | whole `runtime` | Conflicting exit code or signal was already recorded. |
 | adapter connection error text | `[]` (or `["hello"]` for a hello sink error) | whole message | The connection is superseded or stale; reason is the server error string. |

@@ -242,6 +242,14 @@ var adapterHelloRejectionReasonDocs = []rejectionReasonDoc{
 		Trigger: "Elastic re-attach names a PID or token confirmed gone."},
 	{Reason: "re-attach not allowed after retention expired", Path: `["hello.agent_pid"]`,
 		Trigger: "Hello arrives after the gone retention period elapsed or the endpoint wrote its retention marker."},
+	{Reason: "identity_conflict", Path: `["hello.agent_pid"]`,
+		Trigger: "An external-supervision hello presents a different harness identity while the current identity still verifies live."},
+	{Reason: "duplicate hello", Path: `["hello"]`,
+		Trigger: "An external-supervision hello arrives for an already-active healthy adapter connection."},
+	{Reason: "observer_pid does not match peer", Path: `["hello.observer_pid"]`,
+		Trigger: "An external-supervision hello declares observer_pid that differs from the adapter connection's OS peer pid."},
+	{Reason: "cannot verify observer process identity", Path: `["hello.observer_start_token"]`,
+		Trigger: "An external-supervision hello's observer_pid and observer_start_token do not verify as a live process."},
 }
 
 func adapterMessageDescription(typ string, limits adapterDocLimits) string {

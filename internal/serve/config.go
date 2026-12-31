@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mmini-bot/agentstatus/internal/adapter"
 	"github.com/mmini-bot/agentstatus/internal/redact"
 	"github.com/mmini-bot/agentstatus/roster"
 )
@@ -389,6 +391,7 @@ type Config struct {
 	SuppressErrorCodes   bool           `json:"suppress_error_codes,omitempty"`
 
 	Retention     Duration `json:"retention,omitempty"`
+	ObserverGrace Duration `json:"observer_grace,omitempty"`
 	StaleAfter    Duration `json:"stale_after,omitempty"`
 	LostAfter     Duration `json:"lost_after,omitempty"`
 	HangAfter     Duration `json:"hang_after,omitempty"`
@@ -396,11 +399,20 @@ type Config struct {
 	IdleAfter     Duration `json:"idle_after,omitempty"`
 	Heartbeat     Duration `json:"heartbeat_interval,omitempty"`
 
-	AdapterSocket string `json:"adapter_socket,omitempty"`
-	RuntimeDir    string `json:"runtime_dir,omitempty"`
-	StateFile     string `json:"state_file,omitempty"`
-	PidFile       string `json:"pid_file,omitempty"`
-	StatusSocket  string `json:"status_socket,omitempty"`
+	AdapterSocket  string `json:"adapter_socket,omitempty"`
+	ObserverSocket string `json:"observer_socket,omitempty"`
+	// Observer control socket options. The listener is optional: it defaults on
+	// when unconfigured, can be explicitly disabled, and a startup failure does
+	// not abort the endpoint unless ObserverSocketRequired is set.
+	ObserverSocketEnabled   *bool  `json:"observer_socket_enabled,omitempty"`
+	ObserverSocketDisabled  bool   `json:"observer_socket_disabled,omitempty"`
+	DisableObserverSocket   bool   `json:"disable_observer_socket,omitempty"`
+	ObserverControlDisabled bool   `json:"observer_control_disabled,omitempty"`
+	ObserverSocketRequired  bool   `json:"observer_socket_required,omitempty"`
+	RuntimeDir              string `json:"runtime_dir,omitempty"`
+	StateFile               string `json:"state_file,omitempty"`
+	PidFile                 string `json:"pid_file,omitempty"`
+	StatusSocket            string `json:"status_socket,omitempty"`
 
 	AgentPID   int    `json:"agent_pid,omitempty"`
 	AgentStart string `json:"agent_start,omitempty"`
@@ -425,20 +437,57 @@ type Config struct {
 
 	// Redaction optionally overrides the default redaction detector settings.
 	Redaction *RedactionConfig `json:"redaction,omitempty"`
+
+	// observerPeerCredentials is an optional test hook injected before the
+	// observer control accept goroutine starts.
+	observerPeerCredentials func(net.Conn) (adapter.Peer, error)
+}
+
+// observerControlDisabled reports whether the optional observer control
+// listener was explicitly disabled by configuration or a sentinel path.
+func (c *Config) observerControlDisabled() bool {
+	if c.ObserverSocketDisabled || c.DisableObserverSocket || c.ObserverControlDisabled {
+		return true
+	}
+	if c.ObserverSocketEnabled != nil && !*c.ObserverSocketEnabled {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ObserverSocket)) {
+	case "off", "none", "disabled", "false", "-":
+		return true
+	}
+	return false
 }
 
 // UnmarshalJSON accepts the documented TLS field names and common aliases for
 // registration files.
 func (c *Config) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	disableObserver := false
+	if sockRaw, ok := raw["observer_socket"]; ok {
+		switch strings.TrimSpace(string(sockRaw)) {
+		case "false", "null", `""`:
+			disableObserver = true
+			delete(raw, "observer_socket")
+			cleaned, err := json.Marshal(raw)
+			if err != nil {
+				return err
+			}
+			data = cleaned
+		}
+	}
 	type alias Config
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
 		return err
 	}
 	*c = Config(a)
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+	if disableObserver {
+		c.ObserverSocketDisabled = true
+		c.ObserverSocket = ""
 	}
 	if subRaw, ok := raw["subscriptions"]; ok {
 		trimmed := strings.TrimSpace(string(subRaw))
@@ -714,6 +763,7 @@ type Layout struct {
 	RuntimeDir       string
 	AgentDir         string
 	AdapterSocket    string
+	ObserverSocket   string
 	StateFile        string
 	PidFile          string
 	PidStartFile     string
@@ -807,6 +857,7 @@ func LayoutFor(runtimeDir, agentID string) Layout {
 		RuntimeDir:       runtimeDir,
 		AgentDir:         agentDir,
 		AdapterSocket:    filepath.Join(agentDir, "adapter.sock"),
+		ObserverSocket:   filepath.Join(agentDir, "observer.sock"),
 		StateFile:        filepath.Join(agentDir, "state.json"),
 		PidFile:          pidFile,
 		PidStartFile:     pidFile + ".start",
@@ -882,6 +933,9 @@ func (c *Config) DefaultConfig() error {
 	if c.Retention <= 0 {
 		c.Retention = Duration(24 * time.Hour)
 	}
+	if c.ObserverGrace <= 0 {
+		c.ObserverGrace = Duration(300 * time.Second)
+	}
 	if c.StaleAfter <= 0 {
 		c.StaleAfter = Duration(15 * time.Second)
 	}
@@ -946,6 +1000,12 @@ func (c *Config) DefaultConfig() error {
 	layout := LayoutFor(c.RuntimeDir, c.AgentID)
 	if strings.TrimSpace(c.AdapterSocket) == "" {
 		c.AdapterSocket = layout.AdapterSocket
+	}
+	if c.observerControlDisabled() {
+		c.ObserverSocket = ""
+		c.ObserverSocketRequired = false
+	} else if strings.TrimSpace(c.ObserverSocket) == "" {
+		c.ObserverSocket = layout.ObserverSocket
 	}
 	if strings.TrimSpace(c.StateFile) == "" {
 		c.StateFile = layout.StateFile

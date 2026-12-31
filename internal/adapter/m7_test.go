@@ -322,6 +322,10 @@ func TestM7G1_8FrozenHelloRejectionSetMatchesBehaviorAndDocs(t *testing.T) {
 		{"cannot confirm monitored process is gone for re-attach", `["hello.agent_pid"]`},
 		{"new agent process is not alive for re-attach", `["hello.agent_pid"]`},
 		{"re-attach not allowed after retention expired", `["hello.agent_pid"]`},
+		{"identity_conflict", `["hello.agent_pid"]`},
+		{"duplicate hello", `["hello"]`},
+		{"observer_pid does not match peer", `["hello.observer_pid"]`},
+		{"cannot verify observer process identity", `["hello.observer_start_token"]`},
 	}
 	expected := append(append([]struct{ reason, path string }{}, baseline...), additions...)
 
@@ -1616,6 +1620,10 @@ func m7FrozenPackageRejectErrorReasons() []string {
 		"cannot confirm monitored process is gone for re-attach",
 		"new agent process is not alive for re-attach",
 		"re-attach not allowed after retention expired",
+		"identity_conflict",
+		"duplicate hello",
+		"observer_pid does not match peer",
+		"cannot verify observer process identity",
 	}
 }
 

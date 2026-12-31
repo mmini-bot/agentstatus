@@ -202,6 +202,7 @@ func (s *Store) SetProgressFromAdapterChecked(p Progress, at time.Time) []string
 func (s *Store) IsGone() (bool, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireObserverGraceLocked(s.now())
 	return s.gone, s.goneAt
 }
 

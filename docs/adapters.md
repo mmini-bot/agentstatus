@@ -303,6 +303,10 @@ These ingestion-time reasons reject the whole `hello` message. The wire strings 
 | `cannot confirm monitored process is gone for re-attach` | `["hello.agent_pid"]` | An elastic re-attach candidate is presented while the old identity observation is unknown or unverifiable. |
 | `new agent process is not alive for re-attach` | `["hello.agent_pid"]` | Elastic re-attach names a PID or token confirmed gone. |
 | `re-attach not allowed after retention expired` | `["hello.agent_pid"]` | Hello arrives after the gone retention period elapsed or the endpoint wrote its retention marker. |
+| `identity_conflict` | `["hello.agent_pid"]` | An external-supervision hello presents a different harness identity while the current identity still verifies live. |
+| `duplicate hello` | `["hello"]` | An external-supervision hello arrives for an already-active healthy adapter connection. |
+| `observer_pid does not match peer` | `["hello.observer_pid"]` | An external-supervision hello declares observer_pid that differs from the adapter connection's OS peer pid. |
+| `cannot verify observer process identity` | `["hello.observer_start_token"]` | An external-supervision hello's observer_pid and observer_start_token do not verify as a live process. |
 <!-- END GENERATED ADAPTER TABLES -->
 
 The table also records the two accepted aliases from the M3 schema:

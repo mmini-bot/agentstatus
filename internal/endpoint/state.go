@@ -413,6 +413,10 @@ type Config struct {
 	// re-attach deadline. Zero disables deadline-based expiry unless the
 	// endpoint marks retirement explicitly.
 	Retention time.Duration
+	// ObserverGrace bounds how long an external-supervision observer may be
+	// absent while the pinned harness still verifies live. Zero selects the
+	// default (300 seconds).
+	ObserverGrace time.Duration
 }
 
 // IngestResult reports the outcome of ingesting a sensitive adapter field.
@@ -486,6 +490,28 @@ type Store struct {
 	keys        [5][32]byte
 	keysVersion uint64
 	keysSet     bool
+
+	// Attach-mode external supervision state. All snapshot additions are
+	// derived from these fields and remain absent in parent mode.
+	externalSupervision bool
+	observation         string
+	identitySource      string
+	observerConnected   bool
+	hasObserverConn     bool
+	observerLastSeenAt  time.Time
+	generation          int64
+	hasGeneration       bool
+	observerState       string
+	shimConnected       *bool
+	droppedEvents       *int64
+	harnessRestarts     int64
+	observerControl     *Observer
+
+	observerDown       bool
+	observerDownAt     time.Time
+	observerGraceUntil time.Time
+	observerReverifyAt time.Time
+	externalExitSeen   bool
 }
 
 // NewStore creates a store with M1 defaults for zero duration fields.
@@ -529,6 +555,13 @@ func NewStore(cfg Config) *Store {
 
 // AgentID returns the configured agent ID.
 func (s *Store) AgentID() string { return s.cfg.AgentID }
+
+// Now returns the store's current clock time.
+func (s *Store) Now() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now()
+}
 
 // Version returns a monotonic counter that changes whenever the snapshot
 // changes.
@@ -591,6 +624,10 @@ func (s *Store) inputsLocked(now time.Time) Inputs {
 
 func (s *Store) refreshLocked(now time.Time) bool {
 	if s.gone {
+		return false
+	}
+	if s.externalSupervision && s.observerDown {
+		// Observer-down grace freezes the last published availability state.
 		return false
 	}
 	ev := Evaluate(s.inputsLocked(now))
@@ -1577,6 +1614,22 @@ func (s *Store) resetForReattachLocked(pid int, start string, at time.Time) {
 	s.sensitive = nil
 	s.withheld = make(map[string]struct{})
 	s.withheldReason = ""
+	s.observation = ""
+	s.identitySource = ""
+	s.observerConnected = false
+	s.hasObserverConn = false
+	s.observerLastSeenAt = time.Time{}
+	s.generation = 0
+	s.hasGeneration = false
+	s.observerState = ""
+	s.shimConnected = nil
+	s.droppedEvents = nil
+	s.observerControl = nil
+	s.observerDown = false
+	s.observerDownAt = time.Time{}
+	s.observerGraceUntil = time.Time{}
+	s.observerReverifyAt = time.Time{}
+	s.externalExitSeen = false
 	s.avail = Availability{
 		Effective: StateUnknown,
 		Since:     FormatTime(at),
@@ -1600,6 +1653,11 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 	if !s.gone {
 		s.gone = true
 		s.goneAt = at
+		s.observerDown = false
+		if s.externalSupervision || s.hasObserverConn {
+			s.observerConnected = false
+			s.hasObserverConn = true
+		}
 		s.process = ProcessObservationGone
 		// Sensitive data is memory-only and is dropped at the moment the
 		// agent is observed gone. Holders see only the withheld path.
@@ -1649,6 +1707,9 @@ func (s *Store) Refresh(at time.Time) {
 	if at.IsZero() {
 		at = s.now()
 	}
+	if s.expireObserverGraceLocked(at) {
+		return
+	}
 	_ = s.refreshLocked(at)
 }
 
@@ -1660,7 +1721,9 @@ func (s *Store) Snapshot() Snapshot {
 }
 
 func (s *Store) snapshotLocked(now time.Time) Snapshot {
-	if !s.gone {
+	s.expireObserverGraceLocked(now)
+	holding := !s.gone && s.externalSupervision && s.observerDown
+	if !s.gone && !holding {
 		_ = s.refreshLocked(now)
 	}
 	evalNow := now
@@ -1681,6 +1744,13 @@ func (s *Store) snapshotLocked(now time.Time) Snapshot {
 			since = FormatTime(evalNow)
 		}
 	}
+	if holding {
+		effective = s.avail.Effective
+		since = s.avail.Since
+		ev.HeartbeatAgeMS = s.avail.HeartbeatAgeMS
+		ev.Process = s.avail.Process
+		ev.HangSuspected = s.avail.HangSuspected
+	}
 	rt := s.runtime
 	if rt.ExitCode != nil {
 		v := *rt.ExitCode
@@ -1696,8 +1766,12 @@ func (s *Store) snapshotLocked(now time.Time) Snapshot {
 		StepsTotal:        cloneInt64Ptr(s.progress.StepsTotal),
 		LastProgressAgeMS: cloneInt64Ptr(s.progress.LastProgressAgeMS),
 	}
+	progressNow := now
+	if holding && !s.observerDownAt.IsZero() {
+		progressNow = s.observerDownAt
+	}
 	if !s.lastProgressAt.IsZero() && !s.gone {
-		age := now.Sub(s.lastProgressAt)
+		age := progressNow.Sub(s.lastProgressAt)
 		if age < 0 {
 			age = 0
 		}
@@ -1711,7 +1785,7 @@ func (s *Store) snapshotLocked(now time.Time) Snapshot {
 		ms := age.Milliseconds()
 		progress.LastProgressAgeMS = &ms
 	}
-	return Snapshot{
+	snap := Snapshot{
 		Schema:  SchemaVersion,
 		AgentID: s.cfg.AgentID,
 		Level:   "",
@@ -1728,4 +1802,35 @@ func (s *Store) snapshotLocked(now time.Time) Snapshot {
 		Withheld:       s.withheldListLocked(),
 		WithheldReason: s.withheldReason,
 	}
+	if s.externalSupervision {
+		snap.Supervision = "external"
+		snap.Observation = s.observation
+		snap.IdentitySource = s.identitySource
+		if s.hasObserverConn {
+			v := s.observerConnected
+			snap.ObserverConnected = &v
+		}
+		if !s.observerLastSeenAt.IsZero() {
+			snap.ObserverLastSeenAt = FormatTime(s.observerLastSeenAt)
+		}
+		if s.hasGeneration {
+			v := s.generation
+			snap.Generation = &v
+		}
+		snap.ObserverState = s.observerState
+		if s.shimConnected != nil {
+			v := *s.shimConnected
+			snap.ShimConnected = &v
+		}
+		if s.droppedEvents != nil {
+			v := *s.droppedEvents
+			snap.DroppedEvents = &v
+		}
+		restarts := s.harnessRestarts
+		snap.HarnessRestarts = &restarts
+	}
+	if s.externalSupervision && s.observerControl != nil {
+		snap.Observer = cloneObserver(s.observerControl)
+	}
+	return snap
 }

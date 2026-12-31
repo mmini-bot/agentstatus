@@ -31,6 +31,22 @@ changes require a new schema version (see `docs/schema-v1.md` and
     frame/handshake timeout/zombie rejections, exit-after-drain interleaving,
     old-connection disconnect fencing, parent-sender fixture.
 
+- Attach-mode slice 2 (endpoint side):
+  - adapters' new optional hello/heartbeat/runtime members accepted; parent-mode
+    messages unchanged;
+  - supervision "external": observer_pid must equal the adapter connection peer
+    pid, observer_start_token verified, duplicate hello rejected, live-identity
+    conflict fencing (identity_conflict while the old identity verifies live),
+    exit_observed goes gone immediately, observer-down grace (default 300 s)
+    with 5 s re-verification, elastic auto-enable scoped to external hellos,
+    configured identity pins stay enforced;
+  - additive snapshot fields and nested observer object (omitted in parent mode,
+    progress level);
+  - optional owner-only observer control socket (v1 line protocol, strict
+    allowlist, bound to its hello, never changes liveness);
+  - new config/CLI options observer_grace, observer_socket (disable supported),
+    baseline agent directory selection preserved.
+
 ## 1.0.4
 
 - Windows Hermes shim transport: CPython on Windows has no `socket.AF_UNIX`

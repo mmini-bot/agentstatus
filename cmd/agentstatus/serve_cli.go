@@ -68,6 +68,11 @@ func serveCLI(args []string) int {
 	stdinAttach := fs.String("attach", "", "with --stdio, attach read-only to the running endpoint for this agent id")
 	runtimeDir := fs.String("runtime-dir", "", "private runtime directory (default: user runtime directory)")
 	adapterSocket := fs.String("adapter-socket", "", "Unix socket path for the adapter protocol")
+	observerSocket := fs.String("observer-socket", "", "Unix socket path for the optional observer control protocol (off/none/disabled disables it)")
+	observerSocketEnabled := fs.Bool("observer-socket-enabled", true, "enable the optional observer control socket")
+	observerSocketDisabled := fs.Bool("observer-socket-disabled", false, "explicitly disable the observer control socket")
+	noObserverSocket := fs.Bool("no-observer-socket", false, "alias to disable the observer control socket")
+	observerSocketRequired := fs.Bool("observer-socket-required", false, "abort startup if the observer control socket cannot be started")
 	stateFile := fs.String("state-file", "", "persisted non-sensitive state file path")
 	pidFile := fs.String("pid-file", "", "endpoint PID file path")
 	statusSocket := fs.String("status-socket", "", "local read-only status socket path")
@@ -78,6 +83,7 @@ func serveCLI(args []string) int {
 	staleAfter := fs.Duration("stale-after", endpoint.DefaultStaleAfter, "heartbeat age after which availability is stale")
 	lostAfter := fs.Duration("lost-after", endpoint.DefaultLostAfter, "heartbeat age after which availability is unresponsive")
 	retention := fs.Duration("retention", 24*time.Hour, "how long the endpoint keeps answering after the agent is gone")
+	observerGrace := fs.Duration("observer-grace", 300*time.Second, "observer-down grace for external supervision while the harness verifies live")
 	var retainAlias time.Duration
 	fs.DurationVar(&retainAlias, "retain", 24*time.Hour, "alias for --retention")
 	subsEnabled := fs.Bool("subscriptions-enabled", true, "enable resource subscriptions (default true)")
@@ -205,6 +211,25 @@ func serveCLI(args []string) int {
 	if visited["adapter-socket"] {
 		cfg.AdapterSocket = *adapterSocket
 	}
+	if visited["observer-socket"] {
+		cfg.ObserverSocket = *observerSocket
+		if strings.TrimSpace(*observerSocket) == "" {
+			cfg.ObserverSocketDisabled = true
+		}
+	}
+	if visited["observer-socket-enabled"] {
+		v := *observerSocketEnabled
+		cfg.ObserverSocketEnabled = &v
+	}
+	if visited["observer-socket-disabled"] && *observerSocketDisabled {
+		cfg.ObserverSocketDisabled = true
+	}
+	if visited["no-observer-socket"] && *noObserverSocket {
+		cfg.ObserverSocketDisabled = true
+	}
+	if visited["observer-socket-required"] {
+		cfg.ObserverSocketRequired = *observerSocketRequired
+	}
 	if visited["state-file"] {
 		cfg.StateFile = *stateFile
 	}
@@ -242,6 +267,13 @@ func serveCLI(args []string) int {
 	}
 	if visited["retention"] || visited["retain"] {
 		cfg.Retention = serve.Duration(*retention)
+	}
+	if visited["observer-grace"] {
+		if *observerGrace <= 0 {
+			fmt.Fprintf(os.Stderr, "agentstatus serve: --observer-grace must be positive\n")
+			return 2
+		}
+		cfg.ObserverGrace = serve.Duration(*observerGrace)
 	}
 	if visited["subscriptions-enabled"] || visited["subscription-min-interval"] ||
 		visited["max-subscriptions-per-principal"] || visited["max-subscriptions-per-endpoint"] ||

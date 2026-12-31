@@ -76,18 +76,40 @@ type Sensitive struct {
 	Operator            string   `json:"operator,omitempty"`
 }
 
+// Observer is the optional snapshot block fed by the observer control socket.
+// Every member is informational and never affects liveness.
+type Observer struct {
+	ID            string `json:"id,omitempty"`
+	Instance      string `json:"instance,omitempty"`
+	Generation    *int64 `json:"generation,omitempty"`
+	PID           *int   `json:"pid,omitempty"`
+	ShimConnected *bool  `json:"shim_connected,omitempty"`
+	LastControlAt string `json:"last_control_at,omitempty"`
+}
+
 // Snapshot is the full status snapshot stored by the endpoint. Level is filled
 // in by filtering; the stored snapshot leaves it empty.
 type Snapshot struct {
-	Schema         int          `json:"schema"`
-	AgentID        string       `json:"agent_id"`
-	Level          string       `json:"level"`
-	Availability   Availability `json:"availability"`
-	Progress       Progress     `json:"progress"`
-	Runtime        Runtime      `json:"runtime"`
-	Sensitive      *Sensitive   `json:"sensitive,omitempty"`
-	Withheld       []string     `json:"withheld"`
-	WithheldReason string       `json:"withheld_reason,omitempty"`
+	Schema             int          `json:"schema"`
+	AgentID            string       `json:"agent_id"`
+	Level              string       `json:"level"`
+	Availability       Availability `json:"availability"`
+	Progress           Progress     `json:"progress"`
+	Runtime            Runtime      `json:"runtime"`
+	Sensitive          *Sensitive   `json:"sensitive,omitempty"`
+	Withheld           []string     `json:"withheld"`
+	WithheldReason     string       `json:"withheld_reason,omitempty"`
+	Supervision        string       `json:"supervision,omitempty"`
+	Observation        string       `json:"observation,omitempty"`
+	IdentitySource     string       `json:"identity_source,omitempty"`
+	ObserverConnected  *bool        `json:"observer_connected,omitempty"`
+	ObserverLastSeenAt string       `json:"observer_last_seen_at,omitempty"`
+	Generation         *int64       `json:"generation,omitempty"`
+	ObserverState      string       `json:"observer_state,omitempty"`
+	ShimConnected      *bool        `json:"shim_connected,omitempty"`
+	DroppedEvents      *int64       `json:"dropped_events,omitempty"`
+	HarnessRestarts    *int64       `json:"harness_restarts,omitempty"`
+	Observer           *Observer    `json:"observer,omitempty"`
 }
 
 // FormatTime formats a timestamp in UTC RFC3339 seconds. Zero is empty.
