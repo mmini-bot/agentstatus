@@ -23,7 +23,8 @@ type shimServer struct {
 	sidecar    *Sidecar
 	dir        string
 	sock       string
-	ln         *net.UnixListener
+	tokenFile  string
+	ln         net.Listener
 	credential *socketauth.ServerCredential
 
 	mu         sync.Mutex
@@ -37,6 +38,12 @@ type shimServer struct {
 }
 
 func startShimServer(s *Sidecar) (*shimServer, error) {
+	if runtime.GOOS == "windows" {
+		// CPython on Windows has no socket.AF_UNIX, so the shim reaches the
+		// sidecar over a loopback TCP listener guarded by the same one-time
+		// token handshake used for the Unix sockets.
+		return startShimServerTCP(s)
+	}
 	bases := []string{}
 	if runtime.GOOS == "darwin" {
 		bases = []string{"/tmp"}
@@ -105,12 +112,60 @@ func startShimServer(s *Sidecar) (*shimServer, error) {
 	return nil, lastErr
 }
 
+func startShimServerTCP(s *Sidecar) (*shimServer, error) {
+	dir, err := socketauth.MkdirTempPrivate(os.TempDir(), "ash-")
+	if err != nil {
+		return nil, err
+	}
+	// The token guarded loopback listener uses the sibling token-file path
+	// convention (events.token in the owner-only directory).
+	tokenBase := filepath.Join(dir, "events")
+	credential, err := socketauth.NewServerCredential(tokenBase)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		if cerr := credential.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("hermes event server: removing socket credential: %w", cerr))
+		}
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		if cerr := credential.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("hermes event server: removing socket credential: %w", cerr))
+		}
+		_ = os.RemoveAll(dir)
+		return nil, errors.New("hermes event server: listener has no TCP address")
+	}
+	srv := &shimServer{
+		sidecar:    s,
+		dir:        dir,
+		sock:       fmt.Sprintf("tcp://127.0.0.1:%d", addr.Port),
+		tokenFile:  socketauth.TokenPath(tokenBase),
+		ln:         ln,
+		credential: credential,
+		conns:      make(map[uint64]net.Conn),
+		acceptDone: make(chan struct{}),
+	}
+	go srv.acceptLoop()
+	return srv, nil
+}
+
 func (srv *shimServer) SocketPath() string { return srv.sock }
+
+// TokenFile is the path of the token file the shim presents on Windows
+// loopback connections; empty when the platform uses Unix sockets.
+func (srv *shimServer) TokenFile() string { return srv.tokenFile }
 
 func (srv *shimServer) acceptLoop() {
 	defer close(srv.acceptDone)
 	for {
-		conn, err := srv.ln.AcceptUnix()
+		conn, err := srv.ln.Accept()
 		if err != nil {
 			return
 		}

@@ -18,9 +18,10 @@ import (
 
 // Adapter identity and defaults from design sections 3.2.1 and 3.2.3.
 const (
-	AdapterName     = "hermes-agent"
-	AdapterVersion  = "0.1.0"
-	EnvEventsSocket = "AGENTSTATUS_HERMES_EVENTS"
+	AdapterName        = "hermes-agent"
+	AdapterVersion     = "0.1.0"
+	EnvEventsSocket    = "AGENTSTATUS_HERMES_EVENTS"
+	EnvEventsTokenFile = "AGENTSTATUS_HERMES_EVENTS_TOKEN"
 
 	DefaultToolHangAfter     = 30 * time.Minute
 	MaxToolHangAfter         = 2 * time.Hour
@@ -233,7 +234,7 @@ func Run(ctx context.Context, cfg Config) (*adapter.Result, error) {
 	s.events = events
 	defer func() { _ = events.Close() }()
 
-	child, err := startChild(&cfg, events.SocketPath(), s.activity, startedAt, log)
+	child, err := startChild(&cfg, events.SocketPath(), events.TokenFile(), s.activity, startedAt, log)
 	if err != nil {
 		return nil, err
 	}

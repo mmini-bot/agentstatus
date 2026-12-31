@@ -46,7 +46,7 @@ func setEnvValue(env []string, key, value string) []string {
 	return out
 }
 
-func startChild(cfg *Config, eventPath string, activity *activityTracker, startedAt time.Time, log *slog.Logger) (*childProcess, error) {
+func startChild(cfg *Config, eventPath string, tokenFile string, activity *activityTracker, startedAt time.Time, log *slog.Logger) (*childProcess, error) {
 	var stdin io.Reader = cfg.Stdin
 	var devNull *os.File
 	if stdin == nil {
@@ -79,6 +79,9 @@ func startChild(cfg *Config, eventPath string, activity *activityTracker, starte
 	cmd.Stderr = stderrW
 	cmd.SysProcAttr = adapter.ProcessGroupAttr()
 	cmd.Env = setEnvValue(os.Environ(), EnvEventsSocket, eventPath)
+	if tokenFile != "" {
+		cmd.Env = setEnvValue(cmd.Env, EnvEventsTokenFile, tokenFile)
+	}
 	if err := cmd.Start(); err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()

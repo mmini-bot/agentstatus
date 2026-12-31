@@ -7,6 +7,18 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
+## 1.0.4
+
+- Windows Hermes shim transport: CPython on Windows has no `socket.AF_UNIX`
+  (the shim silently failed to connect and the sidecar stayed on
+  generic-wrapper signals). On Windows the sidecar's shim event server now
+  listens on loopback TCP (`127.0.0.1:0`) guarded by the same 256-bit token
+  handshake (`AGENTSTATUS_HERMES_EVENTS=tcp://127.0.0.1:PORT`,
+  `AGENTSTATUS_HERMES_EVENTS_TOKEN=<path>`); Unix platforms keep the Unix
+  socket. Verified end-to-end on a real Windows host (harness 1.0.6, phase
+  idle reported).
+- Added a TCP token-handshake test for the shim event server.
+
 ## 1.0.3
 
 - Windows runtime support: process identity, liveness sampling and termination via

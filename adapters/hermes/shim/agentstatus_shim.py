@@ -118,6 +118,28 @@ def _get(obj, *names):
 def _connect_nonblocking(path):
     s = None
     try:
+        if sys.platform == "win32" and path.startswith("tcp://"):
+            # CPython on Windows has no AF_UNIX; the sidecar listens on
+            # loopback TCP and guards the connection with a token file.
+            host, sep, port = path[len("tcp://"):].rpartition(":")
+            if not sep or not port.isdigit():
+                return None
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            s.connect((host, int(port)))
+            tokpath = os.environ.get("AGENTSTATUS_HERMES_EVENTS_TOKEN", "")
+            if not tokpath:
+                s.close()
+                return None
+            with open(tokpath, "rb") as f:
+                token = f.read().strip()
+            if not token:
+                s.close()
+                return None
+            s.sendall(token + b"\n")
+            s.settimeout(None)
+            s.setblocking(False)
+            return s
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.setblocking(False)
         rc = s.connect_ex(path)
@@ -127,18 +149,6 @@ def _connect_nonblocking(path):
             except Exception:
                 pass
             return None
-        if sys.platform == "win32":
-            # Windows sockets authenticate with the per-socket token file.
-            with open(path + ".token", "rb") as f:
-                token = f.read().strip()
-            if not token:
-                s.close()
-                return None
-            s.setblocking(True)
-            s.settimeout(1.0)
-            s.sendall(token + b"\n")
-            s.settimeout(None)
-            s.setblocking(False)
         return s
     except Exception:
         if s is not None:
