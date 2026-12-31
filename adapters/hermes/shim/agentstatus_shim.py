@@ -412,7 +412,9 @@ plugin = Plugin()
 
 def _observe(target):
     def register(fn):
-        def handler(ctx, event=None, *args, **kwargs):
+        # The plugin SDK validates the handler signature: exactly two positional
+        # parameters (ctx, event) with no *args/**kwargs.
+        def handler(ctx, event):
             try:
                 fn(ctx, event)
             except Exception:

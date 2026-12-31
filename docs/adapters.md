@@ -579,7 +579,11 @@ directory, refuses to overwrite an existing file, and never edits Hermes
 configuration or other harness files. The manifest contains only identity
 metadata; it does not rely on unverified entrypoint or module fields. Place
 the plugin directory in Hermes Agent's plugin directory and enable it
-following the plugin mechanism described in `SURFACE.md`.
+following the plugin mechanism described in `SURFACE.md`. The manifest lists
+the twelve observer hooks in `provides_hooks` (Hermes plugin validation
+requires registered hooks to be declared), and every handler keeps the plain
+two-parameter `(ctx, event)` signature the plugin SDK checks on registration;
+call `hermes plugins validate <dir>` after installing to confirm.
 
 ### 10.2 Start the harness through the sidecar
 

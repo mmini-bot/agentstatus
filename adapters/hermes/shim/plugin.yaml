@@ -1,3 +1,16 @@
 name: agentstatus-hermes
 version: 0.1.0
 description: AgentStatus observer shim for the Hermes Agent plugin SDK.
+provides_hooks:
+  - on_session_start
+  - on_session_finalize
+  - on_session_reset
+  - on_tool_start
+  - pre_tool_call
+  - post_tool_call
+  - pre_api_request
+  - post_api_request
+  - on_stream_start
+  - on_stream_end
+  - subagent_start
+  - subagent_stop

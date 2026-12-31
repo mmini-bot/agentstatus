@@ -7,6 +7,22 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
+## 1.0.3
+
+- Windows runtime support: process identity, liveness sampling and termination via
+  standard-library WinAPI; exclusive supervisor/serve locks; socket credentials as
+  connection-bound token files created with an owner-only protected DACL; persistent
+  supervised run via the contrib scheduled-task helper.
+- Hermes shim: register hook handlers with the exact two-parameter signature
+  `(ctx, event)` that the Hermes plugin SDK (`Plugin.on`) validates; the
+  previous variadic wrapper was rejected at import time on a real Hermes Agent
+  1.0.6 host ("expected (ctx: HookContext, event: ...)"), leaving the sidecar
+  in generic-wrapper fallback.
+- Hermes shim manifest: declare the twelve observer hooks in `provides_hooks`
+  so `hermes plugins validate` accepts the plugin.
+- Shim tests: the fake SDK now enforces the two-positional-parameter handler
+  signature, so a regression fails in CI.
+
 ## 1.0.2
 
 

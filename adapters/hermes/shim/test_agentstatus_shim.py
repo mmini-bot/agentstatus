@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import importlib.util
 import json
 import os
@@ -20,6 +21,10 @@ class FakePlugin:
 
     def on(self, target):
         def decorator(fn):
+            params = list(inspect.signature(fn).parameters.values())
+            kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            if len(params) != 2 or any(p.kind not in kinds for p in params):
+                raise TypeError("handler must take exactly two positional parameters (ctx, event)")
             self.handlers.append((target, fn))
             return fn
         return decorator
