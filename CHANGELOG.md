@@ -31,6 +31,28 @@ changes require a new schema version (see `docs/schema-v1.md` and
     frame/handshake timeout/zombie rejections, exit-after-drain interleaving,
     old-connection disconnect fencing, parent-sender fixture.
 
+- Attach-mode slice 4a (Windows support):
+  - Windows attach listener: loopback TCP 127.0.0.1:0 with a per-run token
+    file under the protected owner-only DACL, transport "tcp" discovery
+    record, LockFileEx single-instance lock, WSAPoll/WSARecv(MSG_PEEK)
+    liveness probe;
+  - peer identity via GetExtendedTcpTable with same-user SID check and
+    fail-closed fallback behind explicit --identity-source token (requires
+    corroboration); GetProcessTimes T0/T1 bracket around the shim handshake
+    (preliminary shim_pid line in TCP mode); handle-based exit watcher with
+    1 s polling fallback;
+  - Windows shim: tcp discovery only, transport token + shim_token handshake,
+    strict per-platform transport (Unix shim rejects tcp records);
+  - Task Scheduler XML rendering plus schtasks registration (base trigger
+    elements before extension, case-insensitive task-name collision guard,
+    principal from process token SID), Windows doctor/migrate paths with ACL
+    preflight;
+  - CI: windows-latest job runs go vet ./... plus the Windows attach surface
+    tests (socketauth, adapter attach Windows/TCP tests); full-suite Windows
+    parity for the older packages is a separate follow-up; Windows-only tests
+    and native ACL/probe tests; platform-aware private-file assertions.
+- Review: cage Codex rounds 1-3, final PASS.
+
 - Attach-mode slice 3 (Unix operator tooling):
   - supervisor corroboration for attach identities: --corroborate
     required|preferred|off (default required), --harness-ref; systemd MainPID
