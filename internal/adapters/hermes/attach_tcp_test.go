@@ -640,6 +640,16 @@ func windowsTestConfig(base string) ObserverServiceConfig {
 func logonTriggerChildOrder(t *testing.T, xmlText string) []string {
 	t.Helper()
 	dec := xml.NewDecoder(strings.NewReader(xmlText))
+	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		switch strings.ToUpper(charset) {
+		case "UTF-16", "UTF-16LE", "UTF-16BE", "UTF-8":
+			// xmlText is already decoded Go text; the declaration only
+			// describes the on-disk Task Scheduler file encoding.
+			return input, nil
+		default:
+			return nil, errors.New("unsupported XML charset " + charset)
+		}
+	}
 	var stack []string
 	var order []string
 	inLogon := false
@@ -681,6 +691,7 @@ func TestRenderWindowsTaskXML(t *testing.T) {
 		t.Fatalf("RenderWindowsTaskXML: %v", err)
 	}
 	for _, want := range []string{
+		`<?xml version="1.0" encoding="UTF-16"?>`,
 		"<LogonTrigger>",
 		"<UserId>DOMAIN\\ops</UserId>",
 		"<Repetition>",
@@ -803,8 +814,15 @@ func TestInstallObserverWindowsPlanInstallAndSystemScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "<LogonTrigger>") {
-		t.Fatalf("installed XML = %s", data)
+	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xFE {
+		t.Fatalf("installed XML is not UTF-16LE with BOM: %x", data[:min(len(data), 4)])
+	}
+	installedXML, err := decodeWindowsTaskXML(data)
+	if err != nil {
+		t.Fatalf("decoding installed XML: %v", err)
+	}
+	if !strings.Contains(installedXML, "<LogonTrigger>") {
+		t.Fatalf("installed XML = %s", installedXML)
 	}
 	if len(cmds) != 2 ||
 		!strings.HasPrefix(cmds[0], "schtasks /Create /TN \\agentstatus\\observer-agent-build /XML ") ||
@@ -975,11 +993,15 @@ func TestMigrateWindowsPathsAndRunsSchtasksOnlyWhenStarting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(xmlData), "<Command>"+WindowsDefaultBinaryPath(local)+"</Command>") {
-		t.Fatalf("migrated XML has wrong binary:\n%s", xmlData)
+	migratedXML, err := decodeWindowsTaskXML(xmlData)
+	if err != nil {
+		t.Fatalf("decoding migrated XML: %v", err)
 	}
-	if !strings.Contains(string(xmlData), "--corroborate preferred") {
-		t.Fatalf("migrated XML missing Windows default corroborate:\n%s", xmlData)
+	if !strings.Contains(migratedXML, "<Command>"+WindowsDefaultBinaryPath(local)+"</Command>") {
+		t.Fatalf("migrated XML has wrong binary:\n%s", migratedXML)
+	}
+	if !strings.Contains(migratedXML, "--corroborate preferred") {
+		t.Fatalf("migrated XML missing Windows default corroborate:\n%s", migratedXML)
 	}
 	if _, err := os.Lstat(filepath.Join(pluginDir, "observer-shim.json")); err != nil {
 		t.Fatalf("plugin config not written beside shim: %v", err)

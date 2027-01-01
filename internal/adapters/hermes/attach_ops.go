@@ -672,7 +672,11 @@ func readExistingService(path string) (string, bool, error) {
 	if err != nil {
 		return "", true, err
 	}
-	return string(data), true, nil
+	decoded, err := decodeWindowsTaskXML(data)
+	if err != nil {
+		return "", true, err
+	}
+	return decoded, true, nil
 }
 
 // InstallObserverService renders and installs only our own observer service
@@ -882,7 +886,11 @@ func InstallObserverService(opts InstallObserverOptions) (InstallObserverResult,
 		_ = os.Chmod(cfg.LaunchdLogDir(), 0o700)
 	}
 	mode := os.FileMode(0o644)
-	if err := writeServiceFile(path, []byte(content), mode); err != nil {
+	data := []byte(content)
+	if cfg.Platform == "windows" {
+		data = encodeWindowsTaskXML(content)
+	}
+	if err := writeServiceFile(path, data, mode); err != nil {
 		return res, err
 	}
 	if opts.Start && cfg.Platform == "darwin" && (exists || opts.ActiveCheck != nil) {

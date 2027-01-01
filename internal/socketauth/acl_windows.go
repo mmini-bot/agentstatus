@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,16 +17,20 @@ import (
 )
 
 const (
-	seFileObject            = 1
-	daclSecurityInformation = 0x00000004
-	inheritedAceFlag        = 0x10
-	accessAllowedAceType    = 0
+	seFileObject                     = 1
+	daclSecurityInformation          = 0x00000004
+	protectedDACLSecurityInformation = 0x80000000
+	inheritedAceFlag                 = 0x10
+	accessAllowedAceType             = 0
+	sddlRevision1                    = 1
 )
 
 var (
 	modAdvapi32                                              = syscall.NewLazyDLL("advapi32.dll")
 	procGetNamedSecurityInfoW                                = modAdvapi32.NewProc("GetNamedSecurityInfoW")
 	procGetAce                                               = modAdvapi32.NewProc("GetAce")
+	procGetSecurityDescriptorDacl                            = modAdvapi32.NewProc("GetSecurityDescriptorDacl")
+	procSetNamedSecurityInfoW                                = modAdvapi32.NewProc("SetNamedSecurityInfoW")
 	procConvertStringSecurityDescriptorToSecurityDescriptorW = modAdvapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
 	modKernel32                                              = syscall.NewLazyDLL("kernel32.dll")
 	procCreateMutexW                                         = modKernel32.NewProc("CreateMutexW")
@@ -81,43 +84,84 @@ func currentProcessUserSID() (string, error) {
 	return sid, nil
 }
 
-func findICACLS() (string, error) {
-	if root := os.Getenv("SystemRoot"); root != "" {
-		p := filepath.Join(root, "System32", "icacls.exe")
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p, nil
-		}
-	}
-	p, err := exec.LookPath("icacls")
+// securityDescriptorFromSDDL converts an SDDL string to a self-relative
+// security descriptor. The caller frees the returned descriptor with LocalFree.
+func securityDescriptorFromSDDL(sddl string) (uintptr, error) {
+	sddlPtr, err := syscall.UTF16PtrFromString(sddl)
 	if err != nil {
-		return "", errors.New("icacls not found")
+		return 0, err
 	}
-	return p, nil
+	var sd uintptr
+	r1, _, callErr := procConvertStringSecurityDescriptorToSecurityDescriptorW.Call(
+		uintptr(unsafe.Pointer(sddlPtr)),
+		sddlRevision1,
+		uintptr(unsafe.Pointer(&sd)),
+		0,
+	)
+	runtime.KeepAlive(sddlPtr)
+	if r1 == 0 {
+		if sd != 0 {
+			_, _ = syscall.LocalFree(syscall.Handle(sd))
+		}
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return 0, fmt.Errorf("ConvertStringSecurityDescriptorToSecurityDescriptorW: %w", callErr)
+		}
+		return 0, errors.New("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")
+	}
+	if sd == 0 {
+		return 0, errors.New("ConvertStringSecurityDescriptorToSecurityDescriptorW returned a null descriptor")
+	}
+	return sd, nil
 }
 
-// restrictACL replaces the object's inherited and explicit grants with a
-// single protected full-control ACE for the current process user SID.
+// restrictACL sets the object's DACL directly to a single protected
+// full-control ACE for the current process user SID, replacing every inherited
+// or explicitly injected ACE (for example Administrators or CREATOR OWNER).
 func restrictACL(path string, dir bool) error {
 	sid, err := currentProcessUserSID()
 	if err != nil {
 		return fmt.Errorf("reading current user SID: %w", err)
 	}
-	tool, err := findICACLS()
+	sd, err := securityDescriptorFromSDDL(ownerOnlySDDL(sid, dir))
 	if err != nil {
 		return err
 	}
-	grant := "*" + sid + ":F"
-	if dir {
-		grant = "*" + sid + ":(OI)(CI)F"
-	}
-	cmd := exec.Command(tool, path, "/inheritance:r", "/grant:r", grant)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		detail := strings.TrimSpace(string(out))
-		if detail != "" {
-			return fmt.Errorf("icacls failed: %w: %s", err, detail)
+	defer syscall.LocalFree(syscall.Handle(sd))
+	var daclPresent int32
+	var dacl uintptr
+	var daclDefaulted int32
+	r1, _, callErr := procGetSecurityDescriptorDacl.Call(
+		sd,
+		uintptr(unsafe.Pointer(&daclPresent)),
+		uintptr(unsafe.Pointer(&dacl)),
+		uintptr(unsafe.Pointer(&daclDefaulted)),
+	)
+	if r1 == 0 {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return fmt.Errorf("GetSecurityDescriptorDacl: %w", callErr)
 		}
-		return fmt.Errorf("icacls failed: %w", err)
+		return errors.New("GetSecurityDescriptorDacl failed")
+	}
+	if daclPresent == 0 || dacl == 0 {
+		return errors.New("security descriptor has no DACL")
+	}
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	info := uintptr(daclSecurityInformation | protectedDACLSecurityInformation)
+	r1, _, _ = procSetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		seFileObject,
+		info,
+		0,
+		0,
+		dacl,
+		0,
+	)
+	runtime.KeepAlive(pathPtr)
+	if r1 != 0 {
+		return fmt.Errorf("SetNamedSecurityInfoW: %w", syscall.Errno(r1))
 	}
 	return nil
 }
@@ -214,30 +258,9 @@ func withOwnerOnlySecurityAttributes(dir bool, fn func(*syscall.SecurityAttribut
 	if err != nil {
 		return fmt.Errorf("reading current user SID: %w", err)
 	}
-	sddl := "D:P(A;;FA;;;" + sid + ")"
-	if dir {
-		sddl = "D:P(A;OICI;FA;;;" + sid + ")"
-	}
-	sddlPtr, err := syscall.UTF16PtrFromString(sddl)
+	sd, err := securityDescriptorFromSDDL(ownerOnlySDDL(sid, dir))
 	if err != nil {
 		return err
-	}
-	var sd uintptr
-	r1, _, callErr := procConvertStringSecurityDescriptorToSecurityDescriptorW.Call(
-		uintptr(unsafe.Pointer(sddlPtr)),
-		1, // SDDL_REVISION_1
-		uintptr(unsafe.Pointer(&sd)),
-		0,
-	)
-	runtime.KeepAlive(sddlPtr)
-	if r1 == 0 {
-		if callErr != nil {
-			return fmt.Errorf("ConvertStringSecurityDescriptorToSecurityDescriptorW: %w", callErr)
-		}
-		return errors.New("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")
-	}
-	if sd == 0 {
-		return errors.New("ConvertStringSecurityDescriptorToSecurityDescriptorW returned a null descriptor")
 	}
 	defer syscall.LocalFree(syscall.Handle(sd))
 	sa := syscall.SecurityAttributes{
@@ -301,6 +324,11 @@ func createPrivateTempFile(dir, pattern string) (*os.File, error) {
 			_ = os.Remove(name)
 			return nil, errors.New("wrapping token temp file handle")
 		}
+		if err := restrictACL(name, false); err != nil {
+			_ = f.Close()
+			_ = os.Remove(name)
+			return nil, fmt.Errorf("hardening private file DACL: %w", err)
+		}
 		if err := verifyOwnerOnlyDACL(name); err != nil {
 			_ = f.Close()
 			_ = os.Remove(name)
@@ -335,6 +363,10 @@ func mkdirTempPrivate(base, pattern string) (string, error) {
 				continue
 			}
 			return "", err
+		}
+		if err := restrictACL(dir, true); err != nil {
+			_ = os.Remove(dir)
+			return "", fmt.Errorf("hardening private directory DACL: %w", err)
 		}
 		if err := verifyOwnerOnlyDACL(dir); err != nil {
 			_ = os.Remove(dir)
