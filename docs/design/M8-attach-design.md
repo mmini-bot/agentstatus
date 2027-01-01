@@ -502,6 +502,37 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 | Q11 | Is the observer control socket required or optional for the endpoint? | Optional; without it the `observer` snapshot object stays empty and liveness is unaffected |
 | Q12 | Windows shim transport: loopback TCP + token (as above) or named pipe? | Keep loopback TCP + token for the first slices; named pipe is later hardening (same as Q4) |
 
+### 6.1 Defaults resolved in slice 3 (Unix operator tooling)
+
+- **Corroboration default:** `--corroborate required` for `attach`,
+  `install-observer`, and `migrate` on Unix (Windows remains `preferred`, a
+  later slice). `preferred` binds an uncorroborated shim with
+  `identity_corroborated:false`; `off` skips supervisor lookup. Unreadable
+  supervisor state counts as not corroborated. The effective mode, the
+  harness reference, and the observer connection flags are stored in
+  `<state>/agents/<agent-id>/observer.conf.json` (mode 0600) next to the
+  discovery record. Direct library callers that omit both the mode and the
+  harness reference keep the slice 1-2 behaviour (`off`) so existing tests
+  and embedding code are unchanged.
+- **Service naming:** Linux systemd units are instantiated per agent:
+  `~/.config/systemd/user/<service-name>-observer@<agent-id>.service` for
+  user scope and `/etc/systemd/system/<service-name>-observer@<agent-id>.service`
+  for system scope (system scope prints exact `sudo` commands instead of
+  writing or running them). macOS LaunchAgents are
+  `~/Library/LaunchAgents/<service-name>.observer.<agent-id>.plist` with
+  label `<service-name>.observer.<agent-id>` and logs under
+  `~/Library/Logs/<service-name>/`. `install-observer` requires
+  `--service-name`, `--runtime-dir`, `--adapter-socket`,
+  `--shim-token-file`, and `--harness-ref`; it never renders or edits the
+  harness definition.
+- **Plugin config path:** `observer-shim.json` lives beside the installed shim
+  (`$HERMES_HOME/plugins/agentstatus/observer-shim.json`, default
+  `~/.hermes/plugins/agentstatus/observer-shim.json`), mode 0600, with
+  `agent_id`, `observer_rendezvous` (the observer state root), and
+  `shim_token`. `migrate` also ensures the owner-only shim token file (default
+  `<state>/agents/<agent-id>/shim-token`) and never starts the observer unless
+  `--start-observer` is passed.
+
 ---
 
 ## 7. Non-goals

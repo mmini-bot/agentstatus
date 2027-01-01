@@ -43,6 +43,9 @@ func adapterCLI(args []string) int {
 func printAdapterUsage(w *os.File) {
 	fmt.Fprint(w, `Usage:
   agentstatus adapter hermes [flags] -- <hermes command> [args...]
+  agentstatus adapter hermes install-observer --agent-id ID --service-name NAME --runtime-dir DIR --adapter-socket PATH --shim-token-file PATH --harness-ref NAME [--corroborate MODE] [--plan] [--force]
+  agentstatus adapter hermes doctor --agent-id ID [--json] [--runtime-dir DIR]
+  agentstatus adapter hermes migrate --agent-id ID [--plan] [--start-observer]
   agentstatus adapter hermes print-shim
   agentstatus adapter hermes install-shim --dir DIR
 
@@ -70,6 +73,12 @@ func hermesCLIWithIO(args []string, stdout, stderr io.Writer) int {
 			return hermesInstallShimCLI(args[1:], stdout, stderr)
 		case "attach":
 			return hermesAttachCLI(args[1:], stdout, stderr)
+		case "install-observer":
+			return hermesInstallObserverCLI(args[1:], stdout, stderr)
+		case "doctor":
+			return hermesDoctorCLI(args[1:], stdout, stderr)
+		case "migrate":
+			return hermesMigrateCLI(args[1:], stdout, stderr)
 		case "help", "-h", "--help":
 			printHermesUsage(stdout)
 			return 0
@@ -240,7 +249,10 @@ func hermesCLIWithIO(args []string, stdout, stderr io.Writer) int {
 
 func printHermesUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: agentstatus adapter hermes [flags] -- <hermes command> [args...]
-       agentstatus adapter hermes attach --agent-id ID --adapter-socket PATH --runtime-dir DIR --shim-token-file PATH [--state-dir DIR]
+       agentstatus adapter hermes attach --agent-id ID --adapter-socket PATH --runtime-dir DIR --shim-token-file PATH --harness-ref NAME [--corroborate required|preferred|off] [--state-dir DIR]
+       agentstatus adapter hermes install-observer --agent-id ID --service-name NAME --runtime-dir DIR --adapter-socket PATH --shim-token-file PATH --harness-ref NAME [--corroborate required|preferred|off] [--plan] [--force] [--scope user|system]
+       agentstatus adapter hermes doctor --agent-id ID [--json] [--runtime-dir DIR] [--state-dir DIR]
+       agentstatus adapter hermes migrate --agent-id ID [--plan] [--start-observer] [--plugin-dir DIR] [--supervisor-scope SCOPE]
        agentstatus adapter hermes print-shim
        agentstatus adapter hermes install-shim --dir DIR
 

@@ -24,11 +24,18 @@ type AttachConfig struct {
 	RuntimeDir    string
 	StateDir      string
 	ShimTokenFile string
+	HarnessRef    string
+	// Corroborate is required, preferred, or off. Empty defaults to required
+	// when HarnessRef is set and off for legacy direct-API callers without a
+	// harness ref.
+	Corroborate     string
+	SupervisorScope string
 
 	Logger *slog.Logger
 
 	// Optional tunables and test injection points.
 	IdentityReader      IdentityReader
+	Supervisor          SupervisorReader
 	PeerCredentials     func(net.Conn) (adapter.Peer, error)
 	Now                 func() time.Time
 	Notify              func()
@@ -100,7 +107,36 @@ func (c *AttachConfig) normalize() error {
 	if c.ProgressMinInterval <= 0 {
 		c.ProgressMinInterval = ProgressMinInterval
 	}
+	if err := ValidateSupervisorScope(c.SupervisorScope); err != nil {
+		return err
+	}
+	c.HarnessRef = strings.TrimSpace(c.HarnessRef)
+	if c.HarnessRef != "" {
+		c.HarnessRef = normalizeSystemdUnitRefIfLinux(runtime.GOOS, c.HarnessRef)
+		if err := validateHarnessRef(runtime.GOOS, c.HarnessRef); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(c.Corroborate) == "" {
+		if strings.TrimSpace(c.HarnessRef) != "" {
+			c.Corroborate = DefaultCorroborateMode
+		} else {
+			c.Corroborate = CorroborateOff
+		}
+	}
+	mode, err := ParseCorroborateMode(c.Corroborate)
+	if err != nil {
+		return err
+	}
+	c.Corroborate = mode
+	if c.Supervisor == nil {
+		c.Supervisor = DefaultSupervisorReader(c.SupervisorScope)
+	}
 	return nil
+}
+
+func (c *AttachConfig) confPath() string {
+	return attachConfPath(c.StateDir, c.AgentID)
 }
 
 func (c *AttachConfig) agentDir() string {
@@ -122,6 +158,13 @@ func (c *AttachConfig) lockPath() string {
 type discardWriter struct{}
 
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func normalizeSystemdUnitRefIfLinux(goos, ref string) string {
+	if goos == "linux" {
+		return normalizeSystemdUnitRef(ref)
+	}
+	return ref
+}
 
 func validateAttachAgentID(id string) error {
 	if id == "" {
@@ -345,6 +388,22 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 		recordAt: cfg.Now(),
 		conns:    make(map[uint64]net.Conn),
 	}
+	conf := ObserverConf{
+		V:               AttachRecordVersion,
+		AgentID:         cfg.AgentID,
+		AdapterSocket:   cfg.AdapterSocket,
+		RuntimeDir:      cfg.RuntimeDir,
+		StateDir:        cfg.StateDir,
+		ShimTokenFile:   cfg.ShimTokenFile,
+		HarnessRef:      cfg.HarnessRef,
+		Corroborate:     cfg.Corroborate,
+		SupervisorScope: cfg.SupervisorScope,
+	}
+	if err := writeObserverConf(cfg.confPath(), conf); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+		return fmt.Errorf("hermes attach: writing observer configuration: %w", err)
+	}
 	rec := newObserverRecord(cfg.AgentID, socketPath, core.instance, core.observerStart, cfg.Now())
 	if err := writeObserverRecord(cfg.recordPath(), rec); err != nil {
 		_ = ln.Close()
@@ -491,7 +550,28 @@ func (rt *attachRuntime) handleShimConn(conn net.Conn, id uint64) {
 	if err != nil {
 		return
 	}
-	outcome, oldID, hadOld := rt.core.admitShimConnection(identity, "peer_cred", id, nonce, now,
+	corroborated := false
+	switch rt.cfg.Corroborate {
+	case CorroborateOff:
+		// Skip supervisor lookup entirely.
+	case CorroborateRequired, CorroboratePreferred:
+		ok, cerr := rt.cfg.Supervisor.Corroborate(peer.PID, rt.cfg.HarnessRef)
+		if cerr != nil {
+			rt.cfg.Logger.Warn("supervisor corroboration unreadable", "peer_pid", peer.PID, "harness_ref", rt.cfg.HarnessRef, "error", cerr)
+			ok = false
+		}
+		if !ok {
+			if rt.cfg.Corroborate == CorroborateRequired {
+				rt.cfg.Logger.Warn("shim identity rejected: not corroborated by supervisor", "peer_pid", peer.PID, "harness_ref", rt.cfg.HarnessRef)
+				rt.reject(conn, shimRejectIdentity)
+				return
+			}
+			rt.cfg.Logger.Warn("shim identity bound without supervisor corroboration", "peer_pid", peer.PID, "harness_ref", rt.cfg.HarnessRef)
+		} else {
+			corroborated = true
+		}
+	}
+	outcome, oldID, hadOld := rt.core.admitShimConnectionCorroborated(identity, "peer_cred", id, nonce, now, corroborated,
 		func() { rt.sidecar.attachResetEvents(now, true) },
 		func() { rt.sidecar.attachNoteShimConnected() })
 	switch outcome {

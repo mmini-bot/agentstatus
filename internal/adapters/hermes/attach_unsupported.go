@@ -28,4 +28,8 @@ func acquireObserverLock(path string) (*os.File, bool, error) {
 	return nil, false, errors.New("attach observer lock is only supported on Unix in this slice")
 }
 
+func observerLockHeld(path string) (bool, error) {
+	return false, errors.New("observer lock checks are only supported on Unix in this slice")
+}
+
 func connectionStillOpen(conn net.Conn) bool { return conn != nil }

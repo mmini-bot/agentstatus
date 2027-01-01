@@ -31,6 +31,21 @@ changes require a new schema version (see `docs/schema-v1.md` and
     frame/handshake timeout/zombie rejections, exit-after-drain interleaving,
     old-connection disconnect fencing, parent-sender fixture.
 
+- Attach-mode slice 3 (Unix operator tooling):
+  - supervisor corroboration for attach identities: --corroborate
+    required|preferred|off (default required), --harness-ref; systemd MainPID
+    and cgroup scope/uid validation on Linux, launchctl list plus bounded
+    parent-pid walk on macOS; fail-closed when supervisor state is unreadable;
+  - install-observer (our own launchd plist or systemd user unit only;
+    --plan writes nothing; system scope prints the sudo commands),
+  - doctor (lock, permissions, discovery record, live identity with current
+    start token and peer-cred connection, corroboration, endpoint external
+    with full observation; --json; non-zero on failure),
+  - migrate (idempotent: plugin config observer-shim.json with redacted
+    token output, observer definition installed not started, preflight of all
+    targets including launchd log directory with case-folded darwin checks;
+    never edits harness files or definitions).
+
 - Attach-mode slice 2 (endpoint side):
   - adapters' new optional hello/heartbeat/runtime members accepted; parent-mode
     messages unchanged;

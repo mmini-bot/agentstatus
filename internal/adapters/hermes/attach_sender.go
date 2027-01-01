@@ -28,6 +28,9 @@ func (s *Sidecar) buildAttachHello(snap attachSnapshot, full bool) adapter.Hello
 	}
 	h.Supervision = "external"
 	corroborated := false
+	if snap.Bound != nil {
+		corroborated = snap.Bound.Corroborated
+	}
 	h.IdentityCorroborated = &corroborated
 	h.ObserverPID = s.attach.observerPID
 	h.ObserverStartToken = s.attach.observerStart

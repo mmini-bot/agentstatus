@@ -23,8 +23,11 @@ func hermesAttachCLI(args []string, stdout, stderr io.Writer) int {
 	runtimeDir := fs.String("runtime-dir", "", "short private runtime directory for the event socket (default /tmp/agentstatus-<uid>)")
 	stateDir := fs.String("state-dir", "", "observer state directory (default platform state directory)")
 	shimTokenFile := fs.String("shim-token-file", "", "owner-only file holding the per-install shim token")
+	corroborate := fs.String("corroborate", hermesadapter.DefaultCorroborateMode, "supervisor corroboration mode: required, preferred, or off")
+	harnessRef := fs.String("harness-ref", "", "supervisor reference for corroboration (systemd unit or launchd label)")
+	supervisorScope := fs.String("supervisor-scope", "", "systemd scope hint for corroboration: user, system, or empty (auto)")
 	fs.Usage = func() {
-		fmt.Fprint(stdout, `Usage: agentstatus adapter hermes attach --agent-id ID --adapter-socket PATH --runtime-dir DIR --shim-token-file PATH [--state-dir DIR]
+		fmt.Fprint(stdout, `Usage: agentstatus adapter hermes attach --agent-id ID --adapter-socket PATH --runtime-dir DIR --shim-token-file PATH --harness-ref NAME [--corroborate required|preferred|off] [--state-dir DIR]
 
 Watches an already-running Hermes harness as a sibling observer service, publishes
 the per-user discovery record, accepts the private shim v1 channel and reports
@@ -63,6 +66,15 @@ Flags:
 		fmt.Fprintf(stderr, "agentstatus adapter hermes attach: --shim-token-file is required\n")
 		return 2
 	}
+	mode, err := hermesadapter.ParseCorroborateMode(*corroborate)
+	if err != nil {
+		fmt.Fprintf(stderr, "agentstatus adapter hermes attach: %v\n", err)
+		return 2
+	}
+	if mode != hermesadapter.CorroborateOff && strings.TrimSpace(*harnessRef) == "" {
+		fmt.Fprintf(stderr, "agentstatus adapter hermes attach: --harness-ref is required when --corroborate is %s\n", mode)
+		return 2
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -79,13 +91,16 @@ Flags:
 		case <-ctx.Done():
 		}
 	}()
-	err := hermesadapter.RunAttach(ctx, hermesadapter.AttachConfig{
-		AgentID:       *agentID,
-		AdapterSocket: *adapterSocket,
-		RuntimeDir:    *runtimeDir,
-		StateDir:      *stateDir,
-		ShimTokenFile: *shimTokenFile,
-		Logger:        logger,
+	err = hermesadapter.RunAttach(ctx, hermesadapter.AttachConfig{
+		AgentID:         *agentID,
+		AdapterSocket:   *adapterSocket,
+		RuntimeDir:      *runtimeDir,
+		StateDir:        *stateDir,
+		ShimTokenFile:   *shimTokenFile,
+		HarnessRef:      *harnessRef,
+		Corroborate:     mode,
+		SupervisorScope: *supervisorScope,
+		Logger:          logger,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "agentstatus adapter hermes attach: %v\n", err)

@@ -82,6 +82,25 @@ func acquireObserverLock(path string) (*os.File, bool, error) {
 	return f, true, nil
 }
 
+// observerLockHeld reports whether another open file description currently
+// holds the observer flock. It briefly takes and releases the lock when free.
+func observerLockHeld(path string) (bool, error) {
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, err
+	}
+	defer syscall.Close(fd)
+	err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		return false, nil
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return true, nil
+	}
+	return false, err
+}
+
 // connectionStillOpen peeks the underlying socket without blocking. Go Unix
 // sockets are non-blocking, so EAGAIN means the peer is still connected and no
 // data is pending, while a zero-length read is EOF.

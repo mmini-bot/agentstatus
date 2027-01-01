@@ -783,6 +783,130 @@ agentstatus adapter-check --strict --duration 10s -- \
     --adapter-socket "$SOCK" -- hermes
 ```
 
+### 10.7 Attach-mode observer operations (Unix)
+
+Attach mode runs the sidecar as its own sibling service next to the harness
+service. The operator commands below never edit the harness source, launcher,
+or service definition; they install only our own service definition and the
+plugin configuration file beside the installed shim. Windows is a later slice.
+
+**Supervisor corroboration defaults.** `attach`, `install-observer`, and
+`migrate` default to `--corroborate required` on Unix. `--harness-ref NAME`
+names the harness systemd unit or launchd label. In `required` mode a shim
+identity that cannot be corroborated against that supervisor reference is
+rejected with `shim_reject` reason `identity`, and unreadable supervisor state
+counts as not corroborated. `--corroborate preferred` binds the shim with
+`identity_corroborated:false` in the adapter hello; `--corroborate off` skips
+the supervisor lookup entirely. The effective flags are stored in
+`<state>/agents/<agent-id>/observer.conf.json` (mode 0600) next to the
+discovery record. On Linux the observer resolves the supervisor PID with
+`systemctl [--user] show -p MainPID --value UNIT` and otherwise checks that
+`/proc/<pid>/cgroup` belongs to the unit. The cgroup fallback validates the
+manager hierarchy for the selected scope: a user-scope lookup requires
+`/user.slice/user-<uid>.slice/...` for the observer's uid, and a system-scope
+lookup requires `/system.slice/...`. `--supervisor-scope` accepts `user`,
+`system`, or empty (auto); any other value is rejected rather than silently
+treated as auto. On macOS it parses `launchctl list LABEL` and accepts the job
+PID or a descendant up to 16 parent-PID hops; output must identify one
+unambiguous matching label and PID.
+
+**Install the observer service (`install-observer`):**
+
+```sh
+agentstatus adapter hermes install-observer \
+    --agent-id agent-build --service-name agentstatus \
+    --runtime-dir /tmp/agentstatus-$(id -u) \
+    --adapter-socket /path/to/agents/agent-build/adapter.sock \
+    --shim-token-file /path/to/agent-build/shim-token \
+    --harness-ref hermes.service \
+    [--corroborate required|preferred|off] [--plan] [--force] \
+    [--scope user|system]
+```
+
+- `--plan` prints the target file plus the commands it would run and writes
+  nothing. Installation is idempotent; an existing different definition is
+  left untouched and refused unless `--force` is given.
+- macOS writes `~/Library/LaunchAgents/<service>.observer.<agent-id>.plist`
+  with `RunAtLoad`, `KeepAlive`, `ThrottleInterval=5` and
+  `ProcessType=Background`, logs under `~/Library/Logs/<service>/`, and runs
+  `launchctl bootstrap gui/$UID <plist>`.
+- Linux user scope writes
+  `~/.config/systemd/user/<service>-observer@<agent-id>.service` with
+  `Restart=always`, `RestartSec=2`, `After=<harness-ref>` and
+  `WantedBy=default.target`, then runs `systemctl --user daemon-reload` and
+  `systemctl --user enable --now <unit>`. System scope
+  (`--scope system` or `--system`) writes nothing and prints the exact `sudo`
+  commands for the operator to run instead. The unit never depends on or
+  wraps the harness unit.
+
+**Verify (`doctor`):**
+
+```sh
+agentstatus adapter hermes doctor --agent-id agent-build \
+    [--runtime-dir DIR] [--state-dir DIR] [--json]
+```
+
+`doctor` prints every check (`PASS`/`FAIL` with a reason) and exits non-zero
+unless all pass: the observer holds its per-agent lock (process alive), the
+discovery record and event socket have the required owner-only modes and
+ownership, the observer state has a bound identity whose PID is alive and whose
+current process start token still matches the persisted token, the bound PID
+corroborates against the supervisor when the stored mode is `required`, the
+endpoint reports a current peer-credential binding, and the endpoint status
+snapshot reports both `supervision:"external"` and `observation:"full"` (with
+the observer and shim connected, and explicit `identity_source:"peer_cred"`).
+An unreachable endpoint status socket, missing identity or connection fields,
+connection error such as permission denial, stale identity, disconnected
+observer, or degraded observation fails the check; it is never skipped. These
+are the migration acceptance criteria, so `doctor` is suitable as the
+post-migration gate. `--json` prints one report object with `pass` and a
+`checks` array.
+
+**Migrate from parent mode (`migrate`):**
+
+```sh
+agentstatus adapter hermes migrate --agent-id agent-build \
+    [--plan] [--start-observer]
+```
+
+`migrate` is idempotent and never touches the harness definition. It writes
+or refreshes `observer-shim.json` with `agent_id`, `observer_rendezvous`
+(the state directory root) and the 256-bit `shim_token` beside the installed
+shim, ensures the owner-only shim token file, and installs the observer
+service definition without starting it unless `--start-observer` is given.
+Optional flags (`--plugin-dir`, `--state-dir`, `--runtime-dir`,
+`--adapter-socket`, `--shim-token-file`, `--harness-ref`, `--service-name`,
+`--corroborate`, `--scope`, `--supervisor-scope`, `--service-user`) override
+the defaults or values read back from `observer.conf.json`. The persisted
+harness `supervisor_scope` is preserved in the rendered observer configuration
+and is independent of the observer installation `--scope`. The plugin config is looked up under
+`$HERMES_HOME/plugins/agentstatus` and then `~/.hermes/plugins/agentstatus`.
+On Linux `--harness-ref` defaults to the fully qualified `hermes.service`.
+Before any write, migration preflights the complete configuration and every
+target: invalid service names, scopes, users, or harness references are
+rejected with nothing written, an existing conflicting observer service
+definition or plugin configuration is refused (never overwritten), and a
+service name that collides with the harness reference is rejected.
+`--plan` lists steps and target files, redacts the shim token in printed
+plugin JSON (existing tokens are never printed), lists start commands only
+when `--start-observer` is given, and writes nothing. Repeating
+`--start-observer` reconciles actual supervisor state: activation is retried
+when the definition exists but activation previously failed, and an already
+loaded macOS job is not bootstrapped again. After migration it prints the
+operator instruction to restore the harness's canonical definition through the
+harness's own installer or normal restart path, then runs `doctor`, which must
+report full observation with an external supervisor.
+
+**Caveats.** `install-observer`, `doctor`, and `migrate` are Unix-only in
+this slice. The shim's single-discovery-record fallback does not read
+`observer-shim.json`: it stays idle unless `AGENTSTATUS_HERMES_SHIM_TOKEN` is
+set to the 64-hex per-install shim token, so the plugin configuration file
+(or that environment variable) is required when no agent id is configured.
+The shim token file and `observer-shim.json` must be owner-only (0600); the
+observer refuses group/world-accessible tokens and records. If the harness
+installer rewrites its own definition, our observer service is unaffected;
+do not add drop-ins, wrappers, or dependencies to the harness unit.
+
 See [`adapters/hermes/README.md`](../adapters/hermes/README.md) for the
 install, configuration and limit summary.
 

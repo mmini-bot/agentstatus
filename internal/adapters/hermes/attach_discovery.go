@@ -94,6 +94,70 @@ func attachLockPath(stateDir, agentID string) string {
 	return filepath.Join(attachAgentDir(stateDir, agentID), "observer.lock")
 }
 
+func attachConfPath(stateDir, agentID string) string {
+	return filepath.Join(attachAgentDir(stateDir, agentID), "observer.conf.json")
+}
+
+// ObserverConf is the observer configuration stored next to the discovery
+// record at <state>/agents/<agent-id>/observer.conf.json.
+type ObserverConf struct {
+	V               int    `json:"v"`
+	AgentID         string `json:"agent_id"`
+	AdapterSocket   string `json:"adapter_socket,omitempty"`
+	RuntimeDir      string `json:"runtime_dir,omitempty"`
+	StateDir        string `json:"state_dir,omitempty"`
+	ShimTokenFile   string `json:"shim_token_file,omitempty"`
+	HarnessRef      string `json:"harness_ref,omitempty"`
+	Corroborate     string `json:"corroborate"`
+	SupervisorScope string `json:"supervisor_scope,omitempty"`
+}
+
+func writeObserverConf(path string, conf ObserverConf) error {
+	if conf.V == 0 {
+		conf.V = AttachRecordVersion
+	}
+	if conf.Corroborate == "" {
+		conf.Corroborate = DefaultCorroborateMode
+	}
+	return writeJSONAtomic(path, conf, 0o600)
+}
+
+// ReadObserverConf reads and permission-checks observer.conf.json.
+func ReadObserverConf(path string) (ObserverConf, error) {
+	var conf ObserverConf
+	info, err := os.Lstat(path)
+	if err != nil {
+		return conf, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return conf, fmt.Errorf("observer config %s is not a regular file", path)
+	}
+	if err := checkOwnerUID(path, info); err != nil {
+		return conf, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return conf, err
+	}
+	if err := json.Unmarshal(data, &conf); err != nil {
+		return conf, fmt.Errorf("observer config %s: %w", path, err)
+	}
+	if conf.V == 0 {
+		// Tolerate configs written without an explicit version field.
+		conf.V = AttachRecordVersion
+	}
+	if conf.V != AttachRecordVersion {
+		return conf, fmt.Errorf("observer config %s has unsupported version %d", path, conf.V)
+	}
+	if conf.Corroborate == "" {
+		conf.Corroborate = DefaultCorroborateMode
+	}
+	if _, err := ParseCorroborateMode(conf.Corroborate); err != nil {
+		return conf, fmt.Errorf("observer config %s: %w", path, err)
+	}
+	return conf, nil
+}
+
 // AttachEventSocketPath returns the short per-agent event socket path.
 func AttachEventSocketPath(runtimeDir, agentID string) string {
 	if strings.TrimSpace(runtimeDir) == "" {

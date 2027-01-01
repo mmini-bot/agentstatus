@@ -39,8 +39,9 @@ func (i AttachIdentity) sameProcess(other AttachIdentity) bool {
 }
 
 type attachBinding struct {
-	Identity AttachIdentity
-	Source   string
+	Identity     AttachIdentity
+	Source       string
+	Corroborated bool
 }
 
 type attachExitNotice struct {
@@ -211,6 +212,7 @@ type shimInstall struct {
 	connID        uint64
 	nonce         string
 	now           time.Time
+	corroborated  bool
 	reset         func()
 	noteConnected func()
 }
@@ -220,6 +222,10 @@ type shimInstall struct {
 // generation or binding is published, so a failed write cannot make an
 // unpersisted generation visible.
 func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *shimInstall) (bindOutcome, uint64, bool) {
+	corroborated := false
+	if install != nil {
+		corroborated = install.corroborated
+	}
 	var outcome bindOutcome
 	resetCounters := false
 	if c.bound == nil {
@@ -229,7 +235,7 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 		if restored {
 			// The same surviving harness was persisted before an observer
 			// restart. Re-attach without bumping the generation.
-			c.bound = &attachBinding{Identity: id, Source: source}
+			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
 			c.conflict = false
 			outcome = bindNew
 			resetCounters = true
@@ -242,7 +248,7 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			}
 			c.generation = newGeneration
 			c.lastIdentity = newLast
-			c.bound = &attachBinding{Identity: id, Source: source}
+			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
 			c.conflict = false
 			outcome = bindNew
 			resetCounters = true
@@ -258,8 +264,12 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 				}
 				c.generation = newGeneration
 				c.bound.Source = "peer_cred"
+				c.bound.Corroborated = corroborated
 				outcome = bindUpgrade
 			} else {
+				if install != nil {
+					c.bound.Corroborated = corroborated
+				}
 				outcome = bindReconnect
 			}
 		} else if c.liveLocked(cur) {
@@ -277,7 +287,7 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			c.exitNotices = append(c.exitNotices, attachExitNotice{Identity: old.Identity, At: now, Via: "poll"})
 			c.generation = newGeneration
 			c.lastIdentity = newLast
-			c.bound = &attachBinding{Identity: id, Source: source}
+			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
 			c.conflict = false
 			outcome = bindReplaced
 			resetCounters = true
@@ -315,11 +325,16 @@ func (c *attachCore) admitShimIdentity(id AttachIdentity, source string) bindOut
 }
 
 func (c *attachCore) admitShimConnection(id AttachIdentity, source string, connID uint64, nonce string, now time.Time, reset func(), noteConnected func()) (bindOutcome, uint64, bool) {
+	return c.admitShimConnectionCorroborated(id, source, connID, nonce, now, false, reset, noteConnected)
+}
+
+func (c *attachCore) admitShimConnectionCorroborated(id AttachIdentity, source string, connID uint64, nonce string, now time.Time, corroborated bool, reset func(), noteConnected func()) (bindOutcome, uint64, bool) {
 	c.mu.Lock()
 	outcome, oldID, hadOld := c.admitShimLocked(id, source, &shimInstall{
 		connID:        connID,
 		nonce:         nonce,
 		now:           now,
+		corroborated:  corroborated,
 		reset:         reset,
 		noteConnected: noteConnected,
 	})
