@@ -89,13 +89,14 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        # Windows CI covers the Windows attach surface added in this slice.
-        # Full-suite Windows parity for the older packages is a separate
-        # follow-up and is not gated by this job.
-        run: |
-          go test -count=1 ./internal/socketauth
-          go test -count=1 ./internal/adapters/hermes -run 'Windows|TCP|AttachExitWatcher'
+      # Windows CI covers the Windows attach surface added in this slice.
+      # Full-suite Windows parity for the older packages is a separate
+      # follow-up and is not gated by this job.
+      - name: Test socketauth
+        run: go test -count=1 ./internal/socketauth
+
+      - name: Test Hermes Windows attach surface
+        run: go test -count=1 ./internal/adapters/hermes -run 'Windows|TCP|AttachExitWatcher'
 
   shim-python:
     runs-on: ubuntu-latest

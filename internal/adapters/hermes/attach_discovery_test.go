@@ -173,9 +173,6 @@ func TestObserverStateFileAtomicAndPermissions(t *testing.T) {
 }
 
 func TestEnsurePrivateDirRejectsSymlinkAndBadMode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix private directory symlink and mode semantics")
-	}
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
 	if err := os.Mkdir(realDir, 0o700); err != nil {
@@ -183,10 +180,16 @@ func TestEnsurePrivateDirRejectsSymlinkAndBadMode(t *testing.T) {
 	}
 	link := filepath.Join(base, "link")
 	if err := os.Symlink(realDir, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation is not supported on this Windows host: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := ensurePrivateDir(link); err == nil {
 		t.Fatal("ensurePrivateDir accepted symlink")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix private directory mode semantics")
 	}
 	if err := os.Chmod(realDir, 0o755); err != nil {
 		t.Fatal(err)

@@ -725,9 +725,6 @@ func TestM7G1_5OverdueRestoredStateRejectsReattach(t *testing.T) {
 }
 
 func TestM7StaleProcessObservationCannotMarkReattachedIncarnationGone(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
-	}
 	fixed := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
 	store := endpoint.NewStore(endpoint.Config{
 		AgentID: "agent-m7-stale-obs", AdapterTracking: true, Retention: time.Hour,
@@ -760,9 +757,6 @@ func TestM7StaleProcessObservationCannotMarkReattachedIncarnationGone(t *testing
 }
 
 func TestM7PolicyValidationRejectsUnknownAndMixed(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
-	}
 	cases := []struct {
 		name string
 		cfg  Config

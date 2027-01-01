@@ -1647,9 +1647,6 @@ func m7FrozenPackageRejectErrorReasons() []string {
 }
 
 func TestM7G1_8RejectionInventoryCatchesInjectedHelper(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("M7 process identity tests use Unix sleep helper processes")
-	}
 	fixtures := []struct {
 		name   string
 		reason string
