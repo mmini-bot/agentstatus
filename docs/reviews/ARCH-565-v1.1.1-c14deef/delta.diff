@@ -1,0 +1,10 @@
+diff --git a/internal/version/version.go b/internal/version/version.go
+index 11cd3ba..e155541 100644
+--- a/internal/version/version.go
++++ b/internal/version/version.go
+@@ -4,4 +4,4 @@ package version
+ 
+ // Version is the agentstatus version reported in MCP server info and in the
+ // runtime block of the status snapshot.
+-const Version = "1.1.0"
++const Version = "1.1.1"
