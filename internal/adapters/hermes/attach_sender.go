@@ -71,6 +71,8 @@ func (ss *sender) closeAttachSession() {
 	}
 	ss.attachPinned = AttachIdentity{}
 	ss.hasAttachPinned = false
+	ss.connSource = ""
+	ss.attachObservationFull = false
 	ss.resetAttachSenderRuntime()
 }
 
@@ -397,15 +399,23 @@ func (s *Sidecar) attachEndpointLoop() {
 				ss.closeAttachSessionCheckingExit(now)
 				continue
 			}
-			if !ss.conn.full && attachSourceFull(snap.Bound.Source) && snap.ShimConnected {
-				// The endpoint session was negotiated while the shim was
-				// disconnected and therefore lacks progress. A same-H shim
-				// reconnect does not re-hello by itself, so refresh the session.
-				s.log.Info("shim reconnected; reconnecting endpoint with progress signals")
-				ss.closeAttachSessionCheckingExit(now)
-				ss.nextAttempt = time.Time{}
-				ss.backoff = s.cfg.ReconnectBase
-				continue
+			observationFull := attachSourceFull(snap.Bound.Source) && snap.ShimConnected
+			if observationFull && !ss.attachObservationFull {
+				ss.attachObservationFull = true
+				if ss.connSource != "supervisor" && !ss.conn.full {
+					// The endpoint session was negotiated while the shim was
+					// disconnected and therefore lacks progress. A same-H shim
+					// reconnect does not re-hello by itself, so refresh the session.
+					s.log.Info("shim reconnected; reconnecting endpoint with progress signals")
+					ss.closeAttachSessionCheckingExit(now)
+					ss.nextAttempt = time.Time{}
+					ss.backoff = s.cfg.ReconnectBase
+					continue
+				}
+				// A same-H shim connection upgrades a supervisor-only binding to
+				// peer_cred/token in-session: no new adapter hello. The hello
+				// negotiated no progress capability, so conn.full stays false;
+				// only the runtime observation state becomes full.
 			}
 		}
 		if ss.conn == nil {
@@ -438,6 +448,8 @@ func (s *Sidecar) attachEndpointLoop() {
 			ss.conn = ec
 			ss.attachPinned = pinned
 			ss.hasAttachPinned = true
+			ss.connSource = snap.Bound.Source
+			ss.attachObservationFull = full
 			ss.lastHB = time.Time{}
 			ss.hbSeq = 0
 			ss.resetAttachSenderRuntime()

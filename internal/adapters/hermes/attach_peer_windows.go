@@ -18,6 +18,9 @@ const (
 	processQueryLimited  = 0x1000
 	processQueryInfo     = 0x0400
 	tokenQueryAccess     = 0x0008
+	windowsSystemSID     = "S-1-5-18"
+	windowsLocalSvcSID   = "S-1-5-19"
+	windowsNetworkSvcSID = "S-1-5-20"
 )
 
 var (
@@ -136,8 +139,20 @@ func verifyWindowsProcessSameUser(pid int) error {
 	if err != nil {
 		return fmt.Errorf("reading process SID: %w", err)
 	}
+	if isWindowsSystemAccountSID(got) {
+		return fmt.Errorf("%w: process SID %s", errWindowsSystemProcess, got)
+	}
 	if got != want {
-		return fmt.Errorf("process SID %s does not match current user %s", got, want)
+		return fmt.Errorf("%w: process SID %s does not match current user %s", errWindowsOtherUser, got, want)
 	}
 	return nil
+}
+
+func isWindowsSystemAccountSID(sid string) bool {
+	switch sid {
+	case windowsSystemSID, windowsLocalSvcSID, windowsNetworkSvcSID:
+		return true
+	default:
+		return false
+	}
 }

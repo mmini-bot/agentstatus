@@ -796,7 +796,27 @@ in `hello`, `heartbeat` and `runtime`; upgrade the endpoint before switching an
 observer to attach mode. Parent mode output is unchanged and keeps working with
 older endpoints. In attach mode the observer learns the harness identity from
 the shim connection's OS peer credentials (re-verified with the start token)
-and corroborates it against the native supervisor. The observer keeps reporting
+and corroborates it against the native supervisor. When no shim connects, the
+observer independently discovers the harness identity from the native
+supervisor (`systemd` MainPID, `launchctl list`, or the Windows process scan)
+while unbound, verifies the process start token twice, and binds with
+`identity_source:"supervisor"`; this covers a harness started without the
+plugin and an observer restart while the harness stays up. Independent
+discovery is enabled only when `--harness-ref` is configured, `--corroborate`
+is `required` or `preferred` (not `off`), and the platform supervisor reader
+can resolve the harness pid; Windows also requires `--harness-image`, because
+the harness is identified by matching its process image path against that
+glob. PID 0/4, session 0 processes, and processes owned by SYSTEM, LOCAL
+SERVICE or NETWORK SERVICE are confirmed exclusions because they cannot be a
+harness in a user session. For remaining candidates, ownership or image lookup
+failures are not treated as exclusions: a same-session candidate that could
+still match is unresolved and fails the scan closed. The
+scan re-resolves the supervisor pid between the two start-token reads and
+rejects a changed candidate. A later same-H shim connection upgrades the
+source in-session without a new hello, and the scan stops while an identity is
+bound; negotiated hello capabilities do not change in-session, so progress is
+not sent until a session is negotiated with progress. Unreadable or ambiguous
+supervisor state fails closed and binds nothing. The observer keeps reporting
 liveness for the bound harness when the shim disconnects: its `runtime` update
 switches to `observation:"liveness_only"` with `shim_missing:true`, and a
 same-H shim reconnect returns it to `observation:"full"` with

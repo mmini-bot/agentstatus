@@ -66,6 +66,7 @@ const (
 	bindConflict
 	bindReplaced
 	bindPersistFailed
+	bindSkipped
 )
 
 type attachSnapshot struct {
@@ -263,14 +264,14 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 	} else {
 		cur := c.bound.Identity
 		if cur.sameProcess(id) {
-			if c.bound.Source == "supervisor" && source == "peer_cred" {
+			if c.bound.Source == "supervisor" && (source == "peer_cred" || source == "token") {
 				newGeneration := c.generation + 1
 				if err := c.persistState(newGeneration, c.lastIdentity); err != nil {
 					c.log.Warn("observer state persist failed; refusing source upgrade", "error", err)
 					return bindPersistFailed, 0, false
 				}
 				c.generation = newGeneration
-				c.bound.Source = "peer_cred"
+				c.bound.Source = source
 				c.bound.Corroborated = corroborated
 				outcome = bindUpgrade
 			} else {
@@ -349,11 +350,46 @@ func (c *attachCore) admitShimConnectionCorroborated(id AttachIdentity, source s
 	return outcome, oldID, hadOld
 }
 
-// bindSupervisor binds a live identity learned from the supervisor source. It
-// exists so the source-upgrade transition is exercisable by tests; the CLI
-// slice binds identities through shim peer credentials.
+// bindSupervisor binds a live identity learned from the supervisor source
+// without requiring the observer to be unbound. Production discovery uses
+// admitSupervisorIfUnbound.
 func (c *attachCore) bindSupervisor(id AttachIdentity) bindOutcome {
 	return c.admitShimIdentity(id, "supervisor")
+}
+
+// admitSupervisorIfUnbound binds a supervisor-discovered identity only while
+// no identity is bound, so a concurrent shim bind cannot be replaced or
+// turned into a conflict by a stale supervisor scan. reset runs under the core
+// lock on a new binding, matching the shim admission path.
+func (c *attachCore) admitSupervisorIfUnbound(id AttachIdentity, reset func()) bindOutcome {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.admitSupervisorIfUnboundLocked(id, reset)
+}
+
+// admitSupervisorIfUnboundAtGeneration binds a supervisor-discovered identity
+// only while no identity is bound and the observer generation still matches
+// the generation observed when the scan started. A shim that binds and exits
+// mid-scan advances the generation, so its stale scan cannot admit an old
+// candidate after the intervening identity change.
+func (c *attachCore) admitSupervisorIfUnboundAtGeneration(id AttachIdentity, expectedGeneration int64, reset func()) bindOutcome {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generation != expectedGeneration {
+		return bindSkipped
+	}
+	return c.admitSupervisorIfUnboundLocked(id, reset)
+}
+
+func (c *attachCore) admitSupervisorIfUnboundLocked(id AttachIdentity, reset func()) bindOutcome {
+	if c.bound != nil {
+		return bindSkipped
+	}
+	outcome, _, _ := c.admitShimLocked(id, "supervisor", nil)
+	if (outcome == bindNew || outcome == bindReplaced) && reset != nil {
+		reset()
+	}
+	return outcome
 }
 
 func (c *attachCore) pollExitAndReset(now time.Time, reset func(), onShimDisconnected ...func()) (bool, uint64) {

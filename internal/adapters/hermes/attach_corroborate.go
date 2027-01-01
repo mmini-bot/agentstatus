@@ -48,6 +48,13 @@ type SupervisorReader interface {
 	Corroborate(pid int, harnessRef string) (bool, error)
 }
 
+// SupervisorPIDReader is an optional capability of a SupervisorReader that
+// resolves the currently running harness pid from the native supervisor. Any
+// error means unreadable or ambiguous supervisor state and must fail closed.
+type SupervisorPIDReader interface {
+	ResolveHarnessPID(harnessRef string) (int, error)
+}
+
 // SupervisorReaderFunc adapts a function to SupervisorReader.
 type SupervisorReaderFunc func(pid int, harnessRef string) (bool, error)
 
@@ -314,6 +321,43 @@ func (r *SystemdSupervisorReader) Corroborate(pid int, harnessRef string) (bool,
 		return false, fmt.Errorf("supervisor unreadable and cgroup does not match %q: %v", unit, lastCmdErr)
 	}
 	return false, nil
+}
+
+// ResolveHarnessPID returns the running MainPID for the systemd unit named by
+// harnessRef. It tries the configured manager scopes in order and fails closed
+// when no scope reports a running MainPID.
+func (r *SystemdSupervisorReader) ResolveHarnessPID(harnessRef string) (int, error) {
+	unit := strings.TrimSpace(harnessRef)
+	if unit == "" {
+		return 0, errors.New("empty harness ref")
+	}
+	scopes, scopeErr := parseSystemdScopes(r.Scope)
+	if scopeErr != nil {
+		return 0, scopeErr
+	}
+	var lastErr error
+	for _, scope := range scopes {
+		var args []string
+		if scope == "user" {
+			args = append(args, "--user")
+		}
+		args = append(args, "show", "-p", "MainPID", "--value", unit)
+		out, err := r.run("systemctl", args...)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		pid, perr := ParseSystemdMainPID(string(out))
+		if perr != nil {
+			lastErr = perr
+			continue
+		}
+		return pid, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("systemd MainPID unavailable")
+	}
+	return 0, fmt.Errorf("systemd supervisor discovery for %q: %w", unit, lastErr)
 }
 
 func launchctlUnquote(s string) string {
@@ -643,4 +687,22 @@ func (r *LaunchdSupervisorReader) Corroborate(pid int, harnessRef string) (bool,
 		return false, fmt.Errorf("parent-pid walk failed: %w", err)
 	}
 	return ok, nil
+}
+
+// ResolveHarnessPID returns the running PID for the launchd label named by
+// harnessRef.
+func (r *LaunchdSupervisorReader) ResolveHarnessPID(harnessRef string) (int, error) {
+	label := strings.TrimSpace(harnessRef)
+	if label == "" {
+		return 0, errors.New("empty harness ref")
+	}
+	out, err := r.run("launchctl", "list", label)
+	if err != nil {
+		return 0, fmt.Errorf("launchctl list %s: %w", label, err)
+	}
+	pid, err := ParseLaunchctlPIDForLabel(string(out), label)
+	if err != nil {
+		return 0, err
+	}
+	return pid, nil
 }

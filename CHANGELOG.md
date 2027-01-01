@@ -31,6 +31,17 @@ changes require a new schema version (see `docs/schema-v1.md` and
     frame/handshake timeout/zombie rejections, exit-after-drain interleaving,
     old-connection disconnect fencing, parent-sender fixture.
 
+- Attach-mode follow-up (supervisor-only discovery, after the 1.1.0 review):
+  - an unbound observer scans the native supervisor (systemd MainPID,
+    launchctl, Windows process scan) every 2 s, binds a verified identity with
+    identity_source "supervisor" and reports liveness_only/shim_missing until a
+    shim connects; a later same-H shim upgrades the source in the existing
+    session without a new hello or undeclared capabilities; stale scans are
+    guarded by the generation counter; Windows scan excludes PID 0/4, session 0
+    and system-service owners and fails closed on indeterminate same-session
+    candidates;
+  - docs updated (design 2.4/2.5, adapters.md 10.7, discovery prerequisites).
+
 - Attach-mode slice 4b (fault-injection integration tests and liveness-only reporting):
   - observation "liveness_only" with shim_missing reporting while the bound
     harness still verifies live (returns to "full" on same-H reconnect); the

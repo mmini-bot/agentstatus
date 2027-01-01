@@ -37,6 +37,15 @@ type sender struct {
 
 	attachPinned    AttachIdentity
 	hasAttachPinned bool
+	// connSource records the identity_source negotiated by the current endpoint
+	// hello. A supervisor-to-shim source upgrade stays in-session without a new
+	// adapter hello.
+	connSource string
+	// attachObservationFull records whether the current attach session has
+	// observed a full (shim-connected) attachment state for its pinned
+	// identity. It is separate from conn.full, which records only the
+	// capabilities negotiated by hello.
+	attachObservationFull bool
 
 	rejectedPhases   map[string]bool
 	rejectedOperator string

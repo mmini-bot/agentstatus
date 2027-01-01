@@ -199,18 +199,18 @@ Nothing new is invented here.
 6. Bind H, or compare it with the current binding (below).
 
 **Source 2: supervisor (`identity_source: "supervisor"`)** is used when no shim is connected:
-- systemd: `systemctl [--user] show -p MainPID --value <unit>`. If the result is nonzero, check that its `/proc/<pid>/cgroup` matches the unit, and optionally that `/proc/<pid>/exe` matches `--harness-image`.
+- systemd: `systemctl [--user] show -p MainPID --value <unit>`. The MainPID is the candidate harness identity. Verification reads the start token T0, re-resolves the supervisor PID between the token reads and rejects the candidate if the supervised PID changed or became unreadable, then reads T1 and requires `T0 == T1` and a live process. The double token read alone cannot detect a pid reused before T0; the bracketing supervisor re-resolution rejects a changed candidate, and any verification or association failure binds nothing. Corroborating a shim connection additionally checks `/proc/<pid>/cgroup` as described under source 1.
 - launchd: `launchctl list <label>`, parse `"PID" = N;`.
-- Windows: `CreateToolhelp32Snapshot` and `Process32First/Next` (all in `syscall`). Collect processes whose image matches `--harness-image` and whose owner is the current user. Accept only if **exactly one** matches. Otherwise there is no supervisor identity on Windows.
+- Windows: `CreateToolhelp32Snapshot` and `Process32First/Next` (all in `syscall`). Collect processes whose image matches `--harness-image` and whose owner is confirmed to be the current user. Confirmed exclusions are different-user owners, non-matching images, and processes that cannot be a harness in a user session: PID 0/4, session 0 processes, and processes owned by SYSTEM, LOCAL SERVICE or NETWORK SERVICE. For remaining same-session candidates, an unreadable owner or image that could still match is unresolved and fails the scan closed. Accept only if there is **exactly one** confirmed match and no unresolved candidate. Otherwise there is no supervisor identity on Windows.
 
-Polled every 2 s while unbound and every 10 s while bound, as a cross-check.
+Scanned immediately on observer start and every 2 s while unbound (only when `--harness-ref` is set and `--corroborate` is `required` or `preferred`). The scan stops while an identity is bound; the bound identity is re-verified on every poll tick instead. Before binding, the start token is read twice (`T0 == T1`) and the process must verify live. Unreadable or ambiguous supervisor state fails closed and no identity is bound.
 
 **Binding rules**
 - Unbound + verified H -> bind and open an adapter session (hello with H).
 - Bound to H, new shim connection with the same H -> attach the shim to the existing session. No new hello and no flap. This is the **shim reconnect** case.
 - Bound to H, a different verified H' arrives, and H still verifies live -> **conflict**: two harness instances. Keep H, reject H' (the shim gets `{"type":"shim_reject","reason":"conflict"}`), log it, and set `conflict:true` in the next heartbeat. The supervisor decides which instance is real. If the supervisor pid equals H', switch to H'. Every identity change (new bind, exit, source upgrade) increments the observer `generation`; a same-H reconnect keeps it unchanged.
 - Bound to H, and H fails verification (exit event, or the token changed, meaning **PID reuse**) -> H is dead. Send a final `runtime` with `exit_observed`, close the adapter session, and go back to unbound. A process that later sits on the same pid with a different token is a new identity. It is bound only after passing the full procedure.
-- An upgrade from source 2 to source 1 for the same H is an in-session `runtime` update (`identity_source` changes). There is no re-hello.
+- An upgrade from source 2 to source 1 (or to the Windows `token` source) for the same H is an in-session `runtime` update (`identity_source` changes). There is no re-hello.
 
 **Exit detection** (immediate, with polling every 1 s as fallback):
 - Linux: `pidfd_open` through `syscall.Syscall(SYS_PIDFD_OPEN=434)`, then poll. If ENOSYS, fall back to polling.
@@ -240,7 +240,7 @@ The adapter session to the endpoint runs as a sub-machine: DISCONNECTED -> CONNE
 | Harness crashes or restarts | Exit detected -> final runtime `exit_observed` -> session closed -> SEEKING -> new H -> new hello (elastic) | Briefly gone, then re-attached with new identity |
 | Harness upgrade (installer rewrites its own definition) | Our definition is untouched. Same as a restart. If the plugin survives, the shim reconnects through discovery | Same as restart |
 | Observer down, harness up | Shim reconnect loop, events dropped in the shim queue (bounded). The endpoint gets adapter EOF | With attach support (2.6.3): last state kept while pinned H verifies live, `observer_connected:false`. Old endpoint: gone until the observer is back |
-| Observer restarts while harness up | Lock, then new record (new instance, new token), then supervisor identity in under 2 s, then shim re-reads the record and reconnects | Re-attached with the **same** H, so the endpoint can tell it is the same process |
+| Observer restarts while harness up | Lock, then new record (new instance, new token), then immediate supervisor identity scan (repeated every 2 s while unbound), then shim re-reads the record and reconnects | Re-attached with the **same** H, so the endpoint can tell it is the same process |
 | Both down, start in any order | Observer first -> SEEKING. Harness first -> the shim retries until the record appears; the observer binds through shim or supervisor on start | Converges within 2 s plus the shim backoff (at most 10 s) |
 | Endpoint down or restarting | Observer backoff. Latest state replayed on reconnect | Rebuilt within one backoff interval |
 | Old parent-mode sidecar still present | Lock not held by it, so both could run. The endpoint sees two adapters for one agent. See migration (section 4) | Migration orders steps to avoid this |

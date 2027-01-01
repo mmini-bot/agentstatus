@@ -51,6 +51,9 @@ type AttachConfig struct {
 	ReconnectMax        time.Duration
 	DialTimeout         time.Duration
 	ProgressMinInterval time.Duration
+	// SupervisorPollInterval bounds how often an unbound observer scans the
+	// native supervisor for the harness identity. Zero defaults to 2s.
+	SupervisorPollInterval time.Duration
 
 	// Internal test hooks. testTransport forces a listener transport on any
 	// host ("tcp") and testTCPPeerPID injects the TCP owning-pid lookup.
@@ -116,13 +119,23 @@ func (c *AttachConfig) normalize() error {
 	if c.ProgressMinInterval <= 0 {
 		c.ProgressMinInterval = ProgressMinInterval
 	}
+	if c.SupervisorPollInterval <= 0 {
+		c.SupervisorPollInterval = DefaultSupervisorPollInterval
+	}
 	if err := ValidateSupervisorScope(c.SupervisorScope); err != nil {
 		return err
 	}
 	c.HarnessRef = strings.TrimSpace(c.HarnessRef)
 	c.HarnessImage = strings.TrimSpace(c.HarnessImage)
 	if c.HarnessRef != "" {
-		c.HarnessRef = normalizeSystemdUnitRefIfLinux(runtime.GOOS, c.HarnessRef)
+		if runtime.GOOS == "linux" {
+			switch c.Supervisor.(type) {
+			case *LaunchdSupervisorReader, *WindowsSupervisorReader:
+				// Test seams for other platforms keep their literal ref.
+			default:
+				c.HarnessRef = normalizeSystemdUnitRefIfLinux(runtime.GOOS, c.HarnessRef)
+			}
+		}
 		if err := validateHarnessRef(runtime.GOOS, c.HarnessRef); err != nil {
 			return err
 		}
@@ -301,6 +314,8 @@ type attachRuntime struct {
 	wg     sync.WaitGroup
 
 	pollWake chan struct{}
+	// supervisorWake wakes supervisor discovery after an exit or state change.
+	supervisorWake chan struct{}
 }
 
 // RunAttach starts the Unix attach-mode observer and blocks until ctx is
@@ -353,6 +368,10 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 			case rt.pollWake <- struct{}{}:
 			default:
 			}
+			select {
+			case rt.supervisorWake <- struct{}{}:
+			default:
+			}
 		}
 	}
 	core, err := newAttachCore(&cfgCopy, log, state)
@@ -388,19 +407,20 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 	sidecar.adapterSocket = cfg.AdapterSocket
 
 	rt = &attachRuntime{
-		cfg:        &cfg,
-		sidecar:    sidecar,
-		core:       core,
-		token:      token,
-		ln:         listener.ln,
-		transport:  listener.transport,
-		socket:     listener.socket,
-		tokenFile:  listener.tokenFile,
-		credential: listener.credential,
-		instance:   core.instance,
-		recordAt:   cfg.Now(),
-		conns:      make(map[uint64]net.Conn),
-		pollWake:   make(chan struct{}, 1),
+		cfg:            &cfg,
+		sidecar:        sidecar,
+		core:           core,
+		token:          token,
+		ln:             listener.ln,
+		transport:      listener.transport,
+		socket:         listener.socket,
+		tokenFile:      listener.tokenFile,
+		credential:     listener.credential,
+		instance:       core.instance,
+		recordAt:       cfg.Now(),
+		conns:          make(map[uint64]net.Conn),
+		pollWake:       make(chan struct{}, 1),
+		supervisorWake: make(chan struct{}, 1),
 	}
 	conf := ObserverConf{
 		V:               AttachRecordVersion,
@@ -446,6 +466,11 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 		defer close(endpointDone)
 		sidecar.attachEndpointLoop()
 	}()
+	supervisorDone := make(chan struct{})
+	go func() {
+		defer close(supervisorDone)
+		rt.supervisorLoop(ctx)
+	}()
 
 	<-ctx.Done()
 	rt.shutdown()
@@ -453,6 +478,7 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 	<-pollDone
 	rt.wg.Wait()
 	<-endpointDone
+	<-supervisorDone
 	cleanupListener()
 	if cur, err := ReadObserverRecord(cfg.recordPath()); err == nil && cur.ObserverInstance == core.instance {
 		_ = os.Remove(cfg.recordPath())
