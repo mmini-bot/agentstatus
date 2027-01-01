@@ -7,12 +7,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 type attRecordServer struct {
@@ -25,11 +27,16 @@ type attRecordServer struct {
 	path   string
 	closed bool
 	wg     sync.WaitGroup
+	cred   *socketauth.ServerCredential
 }
 
 func startAttEndpoint(t *testing.T) *attRecordServer {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "as-att-ep-")
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = ""
+	}
+	dir, err := os.MkdirTemp(base, "as-att-ep-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +47,16 @@ func startAttEndpoint(t *testing.T) *attRecordServer {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(path, 0o600)
-	s := &attRecordServer{ln: ln, dir: dir, path: path}
+	var cred *socketauth.ServerCredential
+	if socketauth.Enabled() {
+		cred, err = socketauth.NewServerCredential(path)
+		if err != nil {
+			_ = ln.Close()
+			_ = os.RemoveAll(dir)
+			t.Fatal(err)
+		}
+	}
+	s := &attRecordServer{ln: ln, dir: dir, path: path, cred: cred}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -61,6 +77,11 @@ func startAttEndpoint(t *testing.T) *attRecordServer {
 			go func(c net.Conn) {
 				defer s.wg.Done()
 				defer c.Close()
+				if cred != nil {
+					if err := cred.AuthenticateConn(c); err != nil {
+						return
+					}
+				}
 				r := bufio.NewReaderSize(c, 4096)
 				for {
 					line, err := readEndpointLine(r, 128*1024)
@@ -105,6 +126,10 @@ func (s *attRecordServer) close() {
 		_ = c.Close()
 	}
 	s.wg.Wait()
+	if s.cred != nil {
+		_ = s.cred.Close()
+		s.cred = nil
+	}
 	_ = os.RemoveAll(s.dir)
 }
 
@@ -121,6 +146,9 @@ func waitForAtt(t *testing.T, timeout time.Duration, what string, fn func() bool
 }
 
 func TestAttachObserverEndToEndShimProtocol(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket peer credentials attach end-to-end test runs on Unix")
+	}
 	ep := startAttEndpoint(t)
 	defer ep.close()
 	reader := newFakeReader()
@@ -380,6 +408,9 @@ func TestRunAttachLockHeldExitsZero(t *testing.T) {
 }
 
 func TestAttachObserverConflictExitAndNewIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket peer credentials attach conflict test runs on Unix")
+	}
 	ep := startAttEndpoint(t)
 	defer ep.close()
 	reader := newFakeReader()

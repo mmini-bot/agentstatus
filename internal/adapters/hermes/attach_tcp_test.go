@@ -188,6 +188,39 @@ func writeTCPShimPrelude(t *testing.T, conn net.Conn, pid int) {
 	}
 }
 
+// dialObserverShim connects a test shim to the observer using the transport
+// recorded by the observer: a Unix socket on Unix or the token-guarded
+// loopback TCP listener on Windows.
+func dialObserverShim(t *testing.T, rec ObserverRecord, agentID string, pid int) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	if rec.Transport == "tcp" {
+		if rec.TokenFile == nil || strings.TrimSpace(*rec.TokenFile) == "" {
+			t.Fatal("TCP discovery record has no token_file")
+		}
+		raw, err := os.ReadFile(*rec.TokenFile)
+		if err != nil {
+			t.Fatalf("read event token: %v", err)
+		}
+		conn, err := net.DialTimeout("tcp", rec.Address, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte(strings.TrimSpace(string(raw)) + "\n")); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		writeTCPShimPrelude(t, conn, pid)
+		writeShimHello(t, conn, agentID, pid, testShimTokenA)
+		return conn, bufio.NewReader(conn)
+	}
+	conn, err := net.Dial("unix", rec.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeShimHello(t, conn, agentID, pid, testShimTokenA)
+	return conn, bufio.NewReader(conn)
+}
+
 func TestTCPAttachListenerAndShimHandshake(t *testing.T) {
 	ep := startAttEndpoint(t)
 	defer ep.close()
@@ -1225,13 +1258,8 @@ func TestAttachExitWatcherWakesPollLoop(t *testing.T) {
 	rec := startTestObserver(t, ep, "agent-watch", reader, func(c *AttachConfig) {
 		c.PollInterval = 10 * time.Second
 	})
-	conn, err := net.Dial("unix", rec.Address)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, r := dialObserverShim(t, rec, "agent-watch", myPID)
 	defer conn.Close()
-	writeShimHello(t, conn, "agent-watch", myPID, testShimTokenA)
-	r := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if line, err := r.ReadString('\n'); err != nil || !strings.Contains(line, `"shim_welcome"`) {
 		t.Fatalf("welcome = %q err=%v", line, err)

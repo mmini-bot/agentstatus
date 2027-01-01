@@ -24,7 +24,11 @@ import (
 func startTestObserver(t *testing.T, ep *attRecordServer, agentID string, reader IdentityReader, tune func(*AttachConfig)) ObserverRecord {
 	t.Helper()
 	stateDir := t.TempDir()
-	runtimeDir, err := os.MkdirTemp("/tmp", "as-att-rt-")
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = ""
+	}
+	runtimeDir, err := os.MkdirTemp(base, "as-att-rt-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +120,9 @@ func (s *signalingIdentityReader) StartToken(pid int) (string, error) {
 }
 
 func TestAttachHandshakeBracketsHelloWithIdentityReads(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix peer credential handshake test runs on Unix")
+	}
 	ep := startAttEndpoint(t)
 	defer ep.close()
 	reader := &signalingIdentityReader{
@@ -159,6 +166,9 @@ func TestAttachHandshakeBracketsHelloWithIdentityReads(t *testing.T) {
 }
 
 func TestAttachHandshakeNegativeRejections(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix peer credential handshake test runs on Unix")
+	}
 	ep := startAttEndpoint(t)
 	defer ep.close()
 	myPID := os.Getpid()
@@ -300,6 +310,9 @@ func TestAttachRejectsZombiePeer(t *testing.T) {
 }
 
 func TestAttachEventActivityAndPingValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix peer credential attach event test runs on Unix")
+	}
 	ep := startAttEndpoint(t)
 	defer ep.close()
 	myPID := os.Getpid()

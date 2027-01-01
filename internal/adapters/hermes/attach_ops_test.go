@@ -711,6 +711,9 @@ func doctorCheck(report DoctorReport, name string) DoctorCheck {
 }
 
 func TestDoctorChecks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("doctor checks use Unix sockets, directory modes, and observer locks")
+	}
 	agentID := "agent-doctor"
 	t.Run("all checks pass with external snapshot", func(t *testing.T) {
 		stateDir, runtimeDir, _, release := setupDoctorFixture(t, agentID)

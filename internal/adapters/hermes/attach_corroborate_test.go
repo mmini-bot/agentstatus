@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -418,6 +419,9 @@ func dialCorroborationShim(t *testing.T, rec ObserverRecord, agentID string) (ne
 }
 
 func TestAttachCorroborationModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("attach corroboration modes use Unix peer credentials and event sockets")
+	}
 	t.Run("required rejects uncorroborated identity", func(t *testing.T) {
 		var calls int32
 		sup := SupervisorReaderFunc(func(pid int, ref string) (bool, error) {

@@ -76,6 +76,9 @@ func TestDiscoveryRecordAtomicWriteAndPermissions(t *testing.T) {
 }
 
 func TestDiscoveryRecordPermissionRejections(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix discovery record and directory permission rejection semantics")
+	}
 	makeRecord := func(t *testing.T) (string, string) {
 		t.Helper()
 		state := t.TempDir()
@@ -170,6 +173,9 @@ func TestObserverStateFileAtomicAndPermissions(t *testing.T) {
 }
 
 func TestEnsurePrivateDirRejectsSymlinkAndBadMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix private directory symlink and mode semantics")
+	}
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
 	if err := os.Mkdir(realDir, 0o700); err != nil {
@@ -181,11 +187,6 @@ func TestEnsurePrivateDirRejectsSymlinkAndBadMode(t *testing.T) {
 	}
 	if err := ensurePrivateDir(link); err == nil {
 		t.Fatal("ensurePrivateDir accepted symlink")
-	}
-	if runtime.GOOS == "windows" {
-		// Windows ensurePrivateDir replaces the DACL of an existing directory
-		// rather than rejecting Unix mode bits.
-		return
 	}
 	if err := os.Chmod(realDir, 0o755); err != nil {
 		t.Fatal(err)

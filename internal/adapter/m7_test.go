@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,9 @@ func m7StartProcess(t *testing.T) *exec.Cmd {
 }
 
 func TestM7G1_2PinnedLiveMismatchUnchanged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	p1 := m7StartProcess(t)
 	p2 := m7StartProcess(t)
 	start1, err := ProcessStartTime(p1.Process.Pid)
@@ -84,6 +88,9 @@ func TestM7G1_2PinnedLiveMismatchUnchanged(t *testing.T) {
 }
 
 func TestM7G1_5RetentionExpiredRejectsHello(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	old := m7StartProcess(t)
 	live := m7StartProcess(t)
 	oldStart, err := ProcessStartTime(old.Process.Pid)
@@ -122,6 +129,9 @@ func TestM7G1_5RetentionExpiredRejectsHello(t *testing.T) {
 }
 
 func TestM7G1_5OverdueRestoredStateRejectsReattach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	old := m7StartProcess(t)
 	live := m7StartProcess(t)
 	oldStart, err := ProcessStartTime(old.Process.Pid)
@@ -161,6 +171,9 @@ func TestM7G1_5OverdueRestoredStateRejectsReattach(t *testing.T) {
 }
 
 func TestM7G1_5RetentionClockCrossesDeadlineDuringHelloVerification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	old := m7StartProcess(t)
 	live := m7StartProcess(t)
 	oldStart, err := ProcessStartTime(old.Process.Pid)
@@ -216,6 +229,9 @@ func TestM7G1_5RetentionClockCrossesDeadlineDuringHelloVerification(t *testing.T
 }
 
 func TestM7G1_5ExplicitIdentityDisablesReattach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	old := m7StartProcess(t)
 	live := m7StartProcess(t)
 	oldStart, err := ProcessStartTime(old.Process.Pid)
@@ -301,6 +317,9 @@ func m7KillProcess(cmd *exec.Cmd) {
 }
 
 func TestM7G1_8FrozenHelloRejectionSetMatchesBehaviorAndDocs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	redactionPaths := []string{"adapter", "hello.version", "hello.agent_start", "hello.agent_started_at", "signals"}
 	baseline := []struct{ reason, path string }{
 		{"redaction", m7FormatRejectedPaths(redactionPaths)},
@@ -1628,6 +1647,9 @@ func m7FrozenPackageRejectErrorReasons() []string {
 }
 
 func TestM7G1_8RejectionInventoryCatchesInjectedHelper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 process identity tests use Unix sleep helper processes")
+	}
 	fixtures := []struct {
 		name   string
 		reason string

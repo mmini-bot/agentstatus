@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,9 @@ func m7WaitState(t *testing.T, path string, cond func(string) bool) string {
 }
 
 func TestM7G1_1ElasticFirstHelloBindsAndSameIdentityReconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	ep, runtimeDir := m7StartElastic(t, Config{AgentID: "agent-m7-g1-1"})
 	layout := LayoutFor(runtimeDir, "agent-m7-g1-1")
 	agent := startSleep(t, "30")
@@ -125,6 +129,9 @@ func TestM7G1_1ElasticFirstHelloBindsAndSameIdentityReconnect(t *testing.T) {
 }
 
 func TestM7G1_3ElasticReattachResetsStateAndPersists(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	ep, runtimeDir := m7StartElastic(t, Config{AgentID: "agent-m7-g1-3", Harness: "configured-harness"})
 	layout := LayoutFor(runtimeDir, "agent-m7-g1-3")
 	configuredHost, _ := os.Hostname()
@@ -222,6 +229,9 @@ func TestM7G1_3ElasticReattachResetsStateAndPersists(t *testing.T) {
 }
 
 func TestM7G1_4ServeRestartPreservesGoneRetentionForReattach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	runtimeDir := shortRuntimeDir(t)
 	const agentID = "agent-m7-g1-4"
 	cfg := Config{
@@ -288,6 +298,9 @@ func TestM7G1_4ServeRestartPreservesGoneRetentionForReattach(t *testing.T) {
 }
 
 func TestM7G1_5DeadNewPIDAndPinnedPostGoneRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	t.Run("dead new pid elastic", func(t *testing.T) {
 		ep, runtimeDir := m7StartElastic(t, Config{AgentID: "agent-m7-g1-5-dead"})
 		layout := LayoutFor(runtimeDir, "agent-m7-g1-5-dead")
@@ -399,6 +412,9 @@ func TestM7G1_5DeadNewPIDAndPinnedPostGoneRejected(t *testing.T) {
 }
 
 func TestM7G1_PinnedStandaloneServeDisablesReattachWithExplicitIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	cases := []struct {
 		name     string
 		identity func(pid int, start string) (int, string)
@@ -480,6 +496,9 @@ func TestM7G1_PinnedStandaloneServeDisablesReattachWithExplicitIdentity(t *testi
 }
 
 func TestM7G1_7OpenSubscriptionSurvivesInPlaceReattach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	dir := t.TempDir()
 	now := time.Now().UTC().Truncate(time.Second)
 	const token = "tok_m7_g1_7"
@@ -633,6 +652,9 @@ func TestM7G1_7OpenSubscriptionSurvivesInPlaceReattach(t *testing.T) {
 }
 
 func TestM7G1_5OverdueRestoredStateRejectsReattach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	runtimeDir := shortRuntimeDir(t)
 	const agentID = "agent-m7-overdue-restored"
 	cfg := Config{
@@ -703,6 +725,9 @@ func TestM7G1_5OverdueRestoredStateRejectsReattach(t *testing.T) {
 }
 
 func TestM7StaleProcessObservationCannotMarkReattachedIncarnationGone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	fixed := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
 	store := endpoint.NewStore(endpoint.Config{
 		AgentID: "agent-m7-stale-obs", AdapterTracking: true, Retention: time.Hour,
@@ -735,6 +760,9 @@ func TestM7StaleProcessObservationCannotMarkReattachedIncarnationGone(t *testing
 }
 
 func TestM7PolicyValidationRejectsUnknownAndMixed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("M7 elastic re-attach tests use Unix helper processes and sockets")
+	}
 	cases := []struct {
 		name string
 		cfg  Config
