@@ -7,7 +7,7 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
-## Unreleased
+## 1.1.0
 
 - Attach-mode design (docs/design/M8-attach-design.md): the adapter can observe
   an externally supervised harness as a sibling observer service instead of
