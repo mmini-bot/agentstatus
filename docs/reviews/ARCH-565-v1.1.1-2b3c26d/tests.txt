@@ -1,0 +1,44 @@
+ARCH-565-v1.1.1-2b3c26d tests and CI evidence
+
+Code head: 2b3c26d98816431dde3611de971dc2442205572e
+Base: bf5b7012ff08bd44c43d6da2910446cce2945b8c
+
+Local runs on the head
+- macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor GOPROXY=off:
+  gofmt -l cmd internal adapters: empty
+  go vet ./...: clean
+  go test -count=1 ./...: all packages pass
+- Linux staging (implementation tree), Go 1.26.12, vendor offline:
+  gofmt -l .: empty; go vet ./...: clean
+  go test ./... -count=1: pass
+  go test -race -count=1 ./internal/adapters/hermes ./internal/serve: pass
+  GOOS=windows go vet ./... and GOOS=windows go build ./...: clean
+- New/changed tests: attach_descendant_test.go (descendant upgrade, sibling
+  takeover rejected, equal-pid upgrade then descendant rejected, pid reuse of
+  accepted descendant rejected, dead wrapper replacement for reconnect and pid
+  reuse), attach_roster_doctor_test.go (doctor on roster endpoint: healthy
+  passes, degraded/unreachable fail), internal/serve/status_roster_test.go
+  (same-user roster snapshot allowed with Sensitive cleared, roster watch
+  refused without bytes, cross-user refused, non-roster unchanged), plist
+  golden tests (KeepAlive SuccessfulExit false).
+
+GitHub Actions run 53121935290 (push of 2b3c26d), all jobs success:
+  test (ubuntu)            1m46s total run
+  race (ubuntu)            pass
+  fuzz                     pass
+  shim-python              pass
+  windows                  pass
+  attach-integration       pass
+  attach-darwin            pass
+  fuzz-mutation            skipped by design on normal pushes
+
+Delta review history (automated, read-only, three rounds):
+  round 1: descendant admission lifetime (High), refusal-test timeouts, and
+           threat-model wording (nits)
+  round 2: fixed; new High: accepted-descendant reconnect and pid reuse must
+           be gated on the bound identity liveness
+  round 3: fixed; PASS
+
+Pilot context: v1.1.0 was verified on the macOS host with --corroborate off;
+after 1.1.1 is released the observer there is switched back to required and
+doctor must pass all checks.
