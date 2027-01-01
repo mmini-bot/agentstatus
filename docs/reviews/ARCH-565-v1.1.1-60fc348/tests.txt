@@ -1,0 +1,42 @@
+ARCH-565-v1.1.1-60fc348 tests and CI evidence
+
+Code head: 60fc348a005c4bf7705a10c58e869c603b61474f
+Previous reviewed head: 2b3c26d98816431dde3611de971dc2442205572e (CHANGES_REQUIRED)
+Base: bf5b7012ff08bd44c43d6da2910446cce2945b8c
+
+Local runs on the head
+- macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor GOPROXY=off:
+  gofmt -l cmd internal adapters: empty
+  go vet ./...: clean
+  go test -count=1 ./...: all packages pass
+- Linux staging (implementation tree), Go 1.26.12, vendor offline:
+  gofmt -l .: empty; go vet ./...: clean
+  go test ./... -count=1: pass
+  go test -race -count=1 ./internal/adapters/hermes ./internal/serve: pass
+  GOOS=windows go vet ./... and go build ./...: clean
+- New tests in attach_descendant_test.go:
+  TestObserverRestartOrderingBindsSupervisorBeforeDescendantShim
+  TestObserverRestartSiblingDescendantRejectedAsConflict
+  TestObserverRestartCorroborationOffBindsShimDirectly
+  TestPersistedAcceptedDescendantRestoredAcrossRestart
+  TestPersistedAcceptedDescendantClearedOnExitAndReplacement
+  TestDescendantAcceptancePersistFailureDoesNotPublishBinding
+
+GitHub Actions run 53124381846 (push of 60fc348), all jobs success:
+  test (ubuntu)            1m39s total run
+  race (ubuntu)            pass
+  fuzz                     pass
+  shim-python              pass
+  windows                  pass
+  attach-integration       pass
+  attach-darwin            pass
+  fuzz-mutation            skipped by design on normal pushes
+
+Delta review (automated, read-only, round 4): PASS for the round-1 blocker
+(restart ordering) and the persisted accepted-descendant item; no new
+blocking defect; one non-blocking test teardown note for later cleanup.
+
+Pilot context: the 1.1.1 release commit will bump internal/version/version.go
+to 1.1.1 and CHANGELOG; an installed observer launchd plist must be reinstalled
+with --force to pick up KeepAlive SuccessfulExit=false (done during the mate
+upgrade).
