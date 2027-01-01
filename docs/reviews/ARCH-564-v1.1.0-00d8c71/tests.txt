@@ -1,0 +1,56 @@
+ARCH-564-v1.1.0-00d8c71 tests and CI evidence
+
+Code head: 00d8c71920edf8c67881b46e0d421b6b34d3e842
+Base (v1.0.4): 066e77ca5bb5218c0d8c59e3d4577487e72e811f
+
+Local runs on the head
+- macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor GOPROXY=off:
+  gofmt -l cmd internal adapters: empty
+  go vet ./...: clean
+  go test -count=1 ./...: all packages pass
+  Python shim: python3 test_attach_shim.py -> OK; test_agentstatus_shim.py -> OK
+- Linux amd64 staging (implementation tree), Go 1.26.12, vendor offline:
+  gofmt -l .: empty
+  go vet ./...: clean
+  go test -count=1 ./...: pass (one known unrelated timing flake
+  TestAdapterCheckHeartbeatIntervalViolation appeared once under load and
+  passed three times in isolation)
+  go test -race -count=1 on the touched packages: pass
+  GOOS=windows go vet ./... and GOOS=windows go build ./...: clean
+- Real Windows host (Go 1.26.12, elevated account):
+  go vet ./...: clean (GOOS native)
+  go test -count=1 ./internal/socketauth: pass
+  go test -count=1 ./internal/adapters/hermes -run
+  'Windows|TCP|AttachExitWatcher|PrivateDir': pass, including
+  TestWindowsTaskRegistrationWhenSchtasksAvailable with a real schtasks
+  create/delete and the native ACL create/replace/reject tests
+  go test -count=1 ./internal/serve -run
+  'TestM7StaleProcessObservationCannotMarkReattachedIncarnationGone|TestM7PolicyValidationRejectsUnknownAndMixed': pass
+  go test -count=1 ./internal/adapter -run
+  'TestM7G1_8RejectionInventoryCatchesInjectedHelper': pass
+- Slice 4b fault-injection suite runtime: about 2 seconds for the new
+  integration tests; package total about 45 s on the staging host.
+
+GitHub Actions run 53099132041 (push of 00d8c71), all jobs success:
+  test (ubuntu)            1m32s
+  race (ubuntu)            1m16s
+  fuzz                     24s
+  shim-python              14s
+  windows                  1m08s   (go vet ./...; socketauth; adapter attach surface)
+  attach-integration       29s     (ubuntu-latest, Unix fault-injection suite)
+  attach-darwin            39s     (macos-latest, adapter attach suite)
+  fuzz-mutation            skipped by design on normal pushes
+
+Review history (read-only automated reviewer, per slice):
+  slice 1 (adapter core + shim): rounds 1-3, final PASS
+  slice 2 (endpoint external): rounds 1-2, final PASS
+  slice 3 (lifecycle tooling): rounds 1-5, final PASS
+  slice 4a (Windows): rounds 1-7, final PASS (incl. CI-driven fixes)
+  slice 4b (fault tests, liveness-only, docs): rounds 1-4, final PASS
+
+Known deliberate limits:
+- Attach mode requires an endpoint from 1.1.0 or later; older endpoints
+  reject the new optional members (golden test with the unmodified decoder).
+- The windows CI job is intentionally scoped to the Windows attach surface;
+  full-suite Windows parity for older packages is a separate follow-up.
+- No cluster node runs attach mode yet; the pilot follows this release.
