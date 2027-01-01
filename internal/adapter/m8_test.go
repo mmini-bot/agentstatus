@@ -121,7 +121,7 @@ func TestM8DecoderRejectsBadTypesAndUnknownMembersElsewhere(t *testing.T) {
 		{name: "heartbeat unknown member", base: validHeartbeat, member: "observer_pid", value: 1, hello: true, path: "observer_pid", reason: "unknown field"},
 		{name: "runtime observation enum", base: validRuntime, member: "observation", value: "bad", hello: true, path: "runtime.observation", reason: "must be full or liveness_only"},
 		{name: "runtime observation type", base: validRuntime, member: "observation", value: 1, hello: true, path: "runtime.observation", reason: "must be a string"},
-		{name: "runtime identity_source enum", base: validRuntime, member: "identity_source", value: "bad", hello: true, path: "runtime.identity_source", reason: "must be spawn, peer_cred or supervisor"},
+		{name: "runtime identity_source enum", base: validRuntime, member: "identity_source", value: "bad", hello: true, path: "runtime.identity_source", reason: "must be spawn, peer_cred, supervisor or token"},
 		{name: "runtime shim_missing type", base: validRuntime, member: "shim_missing", value: "no", hello: true, path: "runtime.shim_missing", reason: "must be a boolean"},
 		{name: "runtime exit_observed type", base: validRuntime, member: "exit_observed", value: "x", hello: true, path: "runtime.exit_observed", reason: "must be an exit observation object"},
 		{name: "runtime exit_observed via", base: validRuntime, member: "exit_observed", value: map[string]any{"at": "2027-01-01T00:00:00Z", "via": "bad"}, hello: true, path: "runtime.exit_observed", reason: "must be an exit observation object"},

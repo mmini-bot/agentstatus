@@ -7,6 +7,7 @@ never forwards messages, prompts, tool arguments, results or paths.
 import errno
 import collections
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -353,6 +354,36 @@ def _attach_check_socket(address):
     return True
 
 
+def _attach_check_tcp_address(address):
+    if not isinstance(address, str) or not address:
+        raise ValueError("missing tcp address")
+    host, sep, port = address.rpartition(":")
+    if not sep or not port.isdigit():
+        raise ValueError("invalid tcp address")
+    if host.startswith("[") and host.endswith("]"):
+        raise ValueError("tcp address is not loopback")
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except Exception:
+        raise ValueError("tcp address is not a numeric IPv4 loopback address")
+    if str(ip) != host or not ip.is_loopback:
+        raise ValueError("tcp address is not a numeric IPv4 loopback address")
+    port_num = int(port)
+    if port_num <= 0 or port_num > 65535:
+        raise ValueError("invalid tcp port")
+    return host, port_num
+
+
+def _attach_read_transport_token(token_file):
+    if not isinstance(token_file, str) or not token_file:
+        raise ValueError("missing token_file")
+    data = _attach_read_private_file(token_file, owner_only=True)
+    token = data.decode("ascii", "replace").strip()
+    if not _attach_valid_token(token):
+        raise ValueError("invalid transport token")
+    return token
+
+
 def _attach_read_record(path, expected_agent=None):
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -387,13 +418,31 @@ def _attach_read_record(path, expected_agent=None):
         raise ValueError("missing record agent_id")
     if expected_agent is not None and agent_id != expected_agent:
         raise ValueError("record agent_id mismatch")
-    if obj.get("transport") != "unix":
+    transport = obj.get("transport")
+    token_file = obj.get("token_file")
+    _attach_require_platform_transport(transport)
+    if transport == "unix":
+        if token_file not in (None,):
+            raise ValueError("unexpected token_file")
+        address = obj.get("address")
+        _attach_check_socket(address)
+    elif transport == "tcp":
+        if not isinstance(token_file, str) or not token_file:
+            raise ValueError("missing token_file")
+        address = obj.get("address")
+        _attach_check_tcp_address(address)
+        _attach_read_transport_token(token_file)
+    else:
         raise ValueError("unsupported transport")
-    if obj.get("token_file") not in (None,):
-        raise ValueError("unexpected token_file")
-    address = obj.get("address")
-    _attach_check_socket(address)
     return obj
+
+
+def _attach_require_platform_transport(transport):
+    if sys.platform == "win32":
+        if transport != "tcp":
+            raise ValueError("unsupported transport")
+    elif transport != "unix":
+        raise ValueError("unsupported transport")
 
 
 def _attach_record_from_config(cfg):
@@ -411,9 +460,11 @@ def _attach_record_from_config(cfg):
         except OSError:
             rdv_st = None
         if rdv_st is None and rdv.endswith(".sock"):
+            _attach_require_platform_transport("unix")
             _attach_check_socket(rdv)
             return {"v": 1, "agent_id": agent_id, "transport": "unix", "address": rdv, "token_file": None}
         if rdv_st is not None and stat.S_ISSOCK(rdv_st.st_mode):
+            _attach_require_platform_transport("unix")
             _attach_check_socket(rdv)
             return {"v": 1, "agent_id": agent_id, "transport": "unix", "address": rdv, "token_file": None}
         if rdv_st is not None and stat.S_ISREG(rdv_st.st_mode):
@@ -469,6 +520,8 @@ def _attach_resolve_target():
             return None
         return {
             "address": rec["address"],
+            "transport": rec.get("transport", "unix"),
+            "token_file": rec.get("token_file"),
             "agent_id": cfg["agent_id"],
             "shim_token": cfg["shim_token"],
             "via": "config",
@@ -490,6 +543,8 @@ def _attach_resolve_target():
         return None
     return {
         "address": rec["address"],
+        "transport": rec.get("transport", "unix"),
+        "token_file": rec.get("token_file"),
         "agent_id": rec["agent_id"],
         "shim_token": token,
         "via": "scan",
@@ -527,10 +582,32 @@ def _attach_connect_once():
     if target is None:
         return None
     sock = None
+    transport = target.get("transport", "unix")
+    transport_token = ""
     try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(_ATTACH_HELLO_TIMEOUT)
-        sock.connect(target["address"])
+        if transport == "tcp":
+            _attach_require_platform_transport("tcp")
+            host, port = _attach_check_tcp_address(target["address"])
+            tokpath = target.get("token_file")
+            if tokpath:
+                transport_token = _attach_read_transport_token(tokpath)
+            sock = socket.create_connection((host, port), timeout=_ATTACH_HELLO_TIMEOUT)
+            sock.settimeout(_ATTACH_HELLO_TIMEOUT)
+            if transport_token:
+                sock.sendall(transport_token.encode("ascii") + b"\n")
+            # Preliminary PID line before shim_hello so the observer can
+            # capture T0 before any shim_hello bytes are read.
+            prelude = {"type": "shim_pid", "v": 1, "pid": os.getpid()}
+            sock.sendall(
+                json.dumps(prelude, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+            )
+        elif transport == "unix":
+            _attach_require_platform_transport("unix")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(_ATTACH_HELLO_TIMEOUT)
+            sock.connect(target["address"])
+        else:
+            raise ValueError("unsupported transport")
         hello = {
             "type": "shim_hello",
             "v": 1,
@@ -540,6 +617,8 @@ def _attach_connect_once():
             "plugin_version": _SHIM_VERSION,
             "shim_token": target["shim_token"],
         }
+        if transport == "tcp" and transport_token:
+            hello["transport_token"] = transport_token
         line = json.dumps(hello, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
         sock.sendall(line)
         reply = json.loads(_attach_read_line(sock).decode("utf-8"))

@@ -20,6 +20,15 @@ type shimHello struct {
 	ShimToken      string `json:"shim_token"`
 }
 
+// shimPrelude is the TCP shim's preliminary PID line. It is sent after the
+// transport token and before shim_hello so the observer can capture T0 before
+// reading any shim_hello bytes, even in token identity mode.
+type shimPrelude struct {
+	Type string `json:"type"`
+	V    int    `json:"v"`
+	PID  int    `json:"pid"`
+}
+
 type shimPing struct {
 	Type    string `json:"type"`
 	Seq     *int64 `json:"seq"`
@@ -55,6 +64,20 @@ func parseShimHello(line []byte) (shimHello, error) {
 		return h, errors.New("missing shim_hello type")
 	}
 	return h, nil
+}
+
+func parseShimPrelude(line []byte) (shimPrelude, error) {
+	var p shimPrelude
+	if err := json.Unmarshal(line, &p); err != nil {
+		return p, fmt.Errorf("invalid shim pid prelude json")
+	}
+	if p.Type != "shim_pid" {
+		return p, errors.New("missing shim_pid type")
+	}
+	if p.V != AttachRecordVersion || p.PID <= 0 {
+		return p, errors.New("invalid shim pid prelude")
+	}
+	return p, nil
 }
 
 func validateShimHello(h shimHello, agentID string, peerPID int, token string) string {

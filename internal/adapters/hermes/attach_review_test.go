@@ -29,7 +29,7 @@ func startTestObserver(t *testing.T, ep *attRecordServer, agentID string, reader
 		t.Fatal(err)
 	}
 	tokenPath := filepath.Join(t.TempDir(), "shim-token")
-	if err := os.WriteFile(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := AttachConfig{
@@ -648,7 +648,7 @@ func TestShimTokenFormatEnforced(t *testing.T) {
 	}
 	for name, token := range cases {
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		if err := writeFileAtomic(path, []byte(token+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := readShimTokenFile(path); err == nil {
@@ -656,7 +656,7 @@ func TestShimTokenFormatEnforced(t *testing.T) {
 		}
 	}
 	good := filepath.Join(dir, "good")
-	if err := os.WriteFile(good, []byte(testShimTokenA+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(good, []byte(testShimTokenA+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tok, err := readShimTokenFile(good)

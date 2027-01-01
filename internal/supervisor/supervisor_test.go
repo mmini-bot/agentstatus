@@ -21,12 +21,27 @@ import (
 	"github.com/mmini-bot/agentstatus/internal/adapter"
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
 	"github.com/mmini-bot/agentstatus/internal/serve"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 var (
 	supTestBin    string
 	supFailHelper string
 )
+
+func privateFileCheck(path string) error {
+	if runtime.GOOS == "windows" {
+		return socketauth.VerifyPrivateFile(path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("mode = %04o, want 0600", info.Mode().Perm())
+	}
+	return nil
+}
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "agentstatus-supervisor-bin-*")
@@ -215,12 +230,8 @@ func TestSupervisorStaticRegistrationsAllocationAndIndex(t *testing.T) {
 		}
 	}
 	indexPath := filepath.Join(runtimeDir, "index.json")
-	info, err := os.Stat(indexPath)
-	if err != nil {
-		t.Fatalf("index file: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("index mode = %o, want 600", info.Mode().Perm())
+	if err := privateFileCheck(indexPath); err != nil {
+		t.Errorf("index file: %v", err)
 	}
 	data, err := os.ReadFile(indexPath)
 	if err != nil {
@@ -295,8 +306,7 @@ func TestSupervisorDynamicRegistrationAndRetireAfterRetention(t *testing.T) {
 	// The control socket is owner-only.
 	controlPath := filepath.Join(runtimeDir, "control.sock")
 	waitUntil(t, 3*time.Second, "control socket", func() bool {
-		st, err := os.Stat(controlPath)
-		return err == nil && st.Mode().Perm() == 0o600
+		return privateFileCheck(controlPath) == nil
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -647,8 +657,7 @@ func waitControlSocket(t *testing.T, runtimeDir string) string {
 	t.Helper()
 	controlPath := filepath.Join(runtimeDir, "control.sock")
 	waitUntil(t, 3*time.Second, "control socket", func() bool {
-		st, err := os.Stat(controlPath)
-		return err == nil && st.Mode().Perm() == 0o600
+		return privateFileCheck(controlPath) == nil
 	})
 	return controlPath
 }

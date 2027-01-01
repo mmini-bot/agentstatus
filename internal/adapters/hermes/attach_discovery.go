@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 const (
@@ -51,14 +54,15 @@ type ObserverStateFile struct {
 
 // DefaultAttachStateDir returns the platform default state root for observers.
 func DefaultAttachStateDir() string {
+	if runtime.GOOS == "windows" {
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			return filepath.Join(local, AttachServiceName)
+		}
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		switch runtime.GOOS {
 		case "darwin":
 			return filepath.Join(home, "Library", "Application Support", AttachServiceName)
-		case "windows":
-			if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
-				return filepath.Join(local, AttachServiceName)
-			}
 		default:
 			if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
 				return filepath.Join(xdg, AttachServiceName)
@@ -66,15 +70,32 @@ func DefaultAttachStateDir() string {
 			return filepath.Join(home, ".local", "state", AttachServiceName)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, "AppData", "Local", AttachServiceName)
+		}
+		return filepath.Join(os.TempDir(), AttachServiceName+"-state")
+	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
 		return filepath.Join(xdg, AttachServiceName)
 	}
 	return filepath.Join(os.TempDir(), AttachServiceName+"-state-"+strconv.Itoa(os.Getuid()))
 }
 
-// DefaultAttachRuntimeDir returns the short /tmp runtime directory required for
-// the event socket path.
+// DefaultAttachRuntimeDir returns the platform default observer runtime
+// directory. Unix keeps the short /tmp path required by sun_path; Windows uses
+// the per-user LOCALAPPDATA directory because the event listener is loopback
+// TCP and needs no short path.
 func DefaultAttachRuntimeDir() string {
+	if runtime.GOOS == "windows" {
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			return filepath.Join(local, AttachServiceName, "runtime")
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, "AppData", "Local", AttachServiceName, "runtime")
+		}
+		return filepath.Join(os.TempDir(), AttachServiceName, "runtime")
+	}
 	return filepath.Join("/tmp", AttachServiceName+"-"+strconv.Itoa(os.Getuid()))
 }
 
@@ -103,11 +124,14 @@ func attachConfPath(stateDir, agentID string) string {
 type ObserverConf struct {
 	V               int    `json:"v"`
 	AgentID         string `json:"agent_id"`
+	ServiceName     string `json:"service_name,omitempty"`
 	AdapterSocket   string `json:"adapter_socket,omitempty"`
 	RuntimeDir      string `json:"runtime_dir,omitempty"`
 	StateDir        string `json:"state_dir,omitempty"`
 	ShimTokenFile   string `json:"shim_token_file,omitempty"`
 	HarnessRef      string `json:"harness_ref,omitempty"`
+	HarnessImage    string `json:"harness_image,omitempty"`
+	IdentitySource  string `json:"identity_source,omitempty"`
 	Corroborate     string `json:"corroborate"`
 	SupervisorScope string `json:"supervisor_scope,omitempty"`
 }
@@ -132,7 +156,7 @@ func ReadObserverConf(path string) (ObserverConf, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return conf, fmt.Errorf("observer config %s is not a regular file", path)
 	}
-	if err := checkOwnerUID(path, info); err != nil {
+	if err := checkPrivateFile(path, info); err != nil {
 		return conf, err
 	}
 	data, err := os.ReadFile(path)
@@ -178,7 +202,7 @@ func randomHexBytes(n int) (string, error) {
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	tmp, err := socketauth.CreatePrivateTempFile(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -206,6 +230,12 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		cleanup()
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		if err := socketauth.VerifyPrivateFile(path); err != nil {
+			_ = os.Remove(path)
+			return fmt.Errorf("verifying private file protection for %s: %w", path, err)
+		}
 	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
@@ -240,10 +270,7 @@ func ReadObserverRecord(path string) (ObserverRecord, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return rec, fmt.Errorf("discovery record %s is not a regular file", path)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return rec, fmt.Errorf("discovery record %s is accessible by group or others", path)
-	}
-	if err := checkOwnerUID(path, info); err != nil {
+	if err := checkPrivateFile(path, info); err != nil {
 		return rec, err
 	}
 	dirInfo, err := os.Lstat(filepath.Dir(path))
@@ -253,10 +280,7 @@ func ReadObserverRecord(path string) (ObserverRecord, error) {
 	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 		return rec, fmt.Errorf("discovery directory for %s is not a real directory", path)
 	}
-	if dirInfo.Mode().Perm() != 0o700 {
-		return rec, fmt.Errorf("discovery directory for %s must be 0700", path)
-	}
-	if err := checkOwnerUID(filepath.Dir(path), dirInfo); err != nil {
+	if err := checkPrivateDir(filepath.Dir(path), dirInfo); err != nil {
 		return rec, err
 	}
 	data, err := os.ReadFile(path)
@@ -269,13 +293,42 @@ func ReadObserverRecord(path string) (ObserverRecord, error) {
 	if rec.V != AttachRecordVersion {
 		return rec, fmt.Errorf("discovery record %s has unsupported version %d", path, rec.V)
 	}
-	if rec.AgentID == "" || rec.Transport != "unix" || rec.Address == "" {
+	if rec.AgentID == "" || rec.Address == "" {
 		return rec, fmt.Errorf("discovery record %s is incomplete", path)
 	}
-	if rec.TokenFile != nil {
-		return rec, fmt.Errorf("discovery record %s has unexpected token_file", path)
+	switch rec.Transport {
+	case "unix":
+		if rec.TokenFile != nil {
+			return rec, fmt.Errorf("discovery record %s has unexpected token_file", path)
+		}
+	case "tcp":
+		if err := validateAttachTCPAddress(rec.Address); err != nil {
+			return rec, fmt.Errorf("discovery record %s: %w", path, err)
+		}
+		if rec.TokenFile == nil || strings.TrimSpace(*rec.TokenFile) == "" {
+			return rec, fmt.Errorf("discovery record %s is missing token_file", path)
+		}
+	default:
+		return rec, fmt.Errorf("discovery record %s has unsupported transport %q", path, rec.Transport)
 	}
 	return rec, nil
+}
+
+func validateAttachTCPAddress(address string) error {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid tcp address %q", address)
+	}
+	ip := net.ParseIP(host)
+	ip4 := ip.To4()
+	if ip == nil || ip4 == nil || !ip4.IsLoopback() || host != ip4.String() {
+		return fmt.Errorf("tcp address %q is not a numeric IPv4 loopback address", address)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 || port > 65535 {
+		return fmt.Errorf("invalid tcp port in %q", address)
+	}
+	return nil
 }
 
 func writeObserverState(path string, st ObserverStateFile) error {
@@ -291,10 +344,7 @@ func readObserverState(path string) (ObserverStateFile, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return st, fmt.Errorf("observer state %s is not a regular file", path)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return st, fmt.Errorf("observer state %s is accessible by group or others", path)
-	}
-	if err := checkOwnerUID(path, info); err != nil {
+	if err := checkPrivateFile(path, info); err != nil {
 		return st, err
 	}
 	data, err := os.ReadFile(path)
@@ -324,10 +374,7 @@ func readShimTokenFile(path string) (string, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("shim token file %s is not a regular file", path)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("shim token file %s is accessible by group or others", path)
-	}
-	if err := checkOwnerUID(path, info); err != nil {
+	if err := checkPrivateFile(path, info); err != nil {
 		return "", err
 	}
 	data, err := os.ReadFile(path)
@@ -351,6 +398,21 @@ func newObserverRecord(agentID, address, instance, startToken string, now time.T
 		Transport:          "unix",
 		Address:            address,
 		TokenFile:          nil,
+		ObserverInstance:   instance,
+		ObserverPID:        os.Getpid(),
+		ObserverStartToken: startToken,
+		WrittenAt:          now.UTC().Format(time.RFC3339),
+	}
+}
+
+func newObserverRecordTCP(agentID, address, tokenFile, instance, startToken string, now time.Time) ObserverRecord {
+	token := tokenFile
+	return ObserverRecord{
+		V:                  AttachRecordVersion,
+		AgentID:            agentID,
+		Transport:          "tcp",
+		Address:            address,
+		TokenFile:          &token,
 		ObserverInstance:   instance,
 		ObserverPID:        os.Getpid(),
 		ObserverStartToken: startToken,

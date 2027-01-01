@@ -158,6 +158,27 @@ func SecurePrivateDir(dir string) error {
 	return securePrivateDir(dir)
 }
 
+// VerifyPrivateDir verifies that dir has owner-only protection. On Unix this
+// is a no-op (mode checks are enforced by callers); on Windows it verifies the
+// protected owner-only DACL.
+func VerifyPrivateDir(dir string) error {
+	return verifyPrivateDir(dir)
+}
+
+// VerifyPrivateFile verifies that path has owner-only protection. On Unix this
+// is a no-op (mode checks are enforced by callers); on Windows it verifies the
+// protected owner-only DACL.
+func VerifyPrivateFile(path string) error {
+	return verifyTokenFile(path)
+}
+
+// CreatePrivateTempFile creates a uniquely named temporary file in dir with
+// owner-only protection applied from creation (0600 on Unix, a protected
+// owner-only DACL on Windows) and verified before it is returned.
+func CreatePrivateTempFile(dir, pattern string) (*os.File, error) {
+	return createPrivateTempFile(dir, pattern)
+}
+
 // MkdirTempPrivate creates a new temporary directory like os.MkdirTemp and
 // gives it owner-only protection from creation: mode 0700 on Unix, or a
 // protected owner-only DACL applied in the creation call and verified before

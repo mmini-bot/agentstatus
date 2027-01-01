@@ -15,16 +15,20 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 // AttachConfig configures one attach-mode observer.
 type AttachConfig struct {
-	AgentID       string
-	AdapterSocket string
-	RuntimeDir    string
-	StateDir      string
-	ShimTokenFile string
-	HarnessRef    string
+	AgentID        string
+	AdapterSocket  string
+	RuntimeDir     string
+	StateDir       string
+	ShimTokenFile  string
+	HarnessRef     string
+	HarnessImage   string
+	IdentitySource string
+	ServiceName    string
 	// Corroborate is required, preferred, or off. Empty defaults to required
 	// when HarnessRef is set and off for legacy direct-API callers without a
 	// harness ref.
@@ -47,6 +51,11 @@ type AttachConfig struct {
 	ReconnectMax        time.Duration
 	DialTimeout         time.Duration
 	ProgressMinInterval time.Duration
+
+	// Internal test hooks. testTransport forces a listener transport on any
+	// host ("tcp") and testTCPPeerPID injects the TCP owning-pid lookup.
+	testTransport  string
+	testTCPPeerPID func(net.Conn) (int, error)
 }
 
 func (c *AttachConfig) normalize() error {
@@ -111,15 +120,26 @@ func (c *AttachConfig) normalize() error {
 		return err
 	}
 	c.HarnessRef = strings.TrimSpace(c.HarnessRef)
+	c.HarnessImage = strings.TrimSpace(c.HarnessImage)
 	if c.HarnessRef != "" {
 		c.HarnessRef = normalizeSystemdUnitRefIfLinux(runtime.GOOS, c.HarnessRef)
 		if err := validateHarnessRef(runtime.GOOS, c.HarnessRef); err != nil {
 			return err
 		}
 	}
+	c.IdentitySource = strings.ToLower(strings.TrimSpace(c.IdentitySource))
+	switch c.IdentitySource {
+	case "", "peer_cred":
+	case "token":
+		if runtime.GOOS != "windows" && c.testTransport != "tcp" {
+			return errors.New("--identity-source token is only supported on Windows")
+		}
+	default:
+		return fmt.Errorf("invalid --identity-source %q (want token)", c.IdentitySource)
+	}
 	if strings.TrimSpace(c.Corroborate) == "" {
 		if strings.TrimSpace(c.HarnessRef) != "" {
-			c.Corroborate = DefaultCorroborateMode
+			c.Corroborate = defaultCorroborateModeForPlatform(runtime.GOOS)
 		} else {
 			c.Corroborate = CorroborateOff
 		}
@@ -130,7 +150,11 @@ func (c *AttachConfig) normalize() error {
 	}
 	c.Corroborate = mode
 	if c.Supervisor == nil {
-		c.Supervisor = DefaultSupervisorReader(c.SupervisorScope)
+		if runtime.GOOS == "windows" {
+			c.Supervisor = &WindowsSupervisorReader{ImageGlob: c.HarnessImage}
+		} else {
+			c.Supervisor = DefaultSupervisorReader(c.SupervisorScope)
+		}
 	}
 	return nil
 }
@@ -202,7 +226,7 @@ func verifyAttachSocket(path string) error {
 	if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("%s is not a unix socket", path)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if platformModeChecksEnabled() && info.Mode().Perm() != 0o600 {
 		return fmt.Errorf("socket %s has mode %04o, want 0600", path, info.Mode().Perm())
 	}
 	return checkOwnerUID(path, info)
@@ -248,24 +272,35 @@ func ensureAttachStateRoot(path string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("state directory %s is not a real directory", path)
 	}
+	if runtime.GOOS == "windows" {
+		if err := socketauth.SecurePrivateDir(path); err != nil {
+			return err
+		}
+		return socketauth.VerifyPrivateDir(path)
+	}
 	return checkOwnerUID(path, info)
 }
 
 type attachRuntime struct {
-	cfg      *AttachConfig
-	sidecar  *Sidecar
-	core     *attachCore
-	token    string
-	ln       *net.UnixListener
-	socket   string
-	instance string
-	recordAt time.Time
+	cfg        *AttachConfig
+	sidecar    *Sidecar
+	core       *attachCore
+	token      string
+	ln         net.Listener
+	transport  string
+	socket     string
+	tokenFile  string
+	credential *socketauth.ServerCredential
+	instance   string
+	recordAt   time.Time
 
 	mu     sync.Mutex
 	nextID uint64
 	conns  map[uint64]net.Conn
 	closed bool
 	wg     sync.WaitGroup
+
+	pollWake chan struct{}
 }
 
 // RunAttach starts the Unix attach-mode observer and blocks until ctx is
@@ -300,54 +335,29 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 	if err != nil {
 		return fmt.Errorf("hermes attach: state file: %w", err)
 	}
-	if err := ensurePrivateDir(cfg.RuntimeDir); err != nil {
-		return fmt.Errorf("hermes attach: runtime directory: %w", err)
-	}
-	socketPath := AttachEventSocketPath(cfg.RuntimeDir, cfg.AgentID)
-	if len(socketPath)+1 > attachSocketLimit() {
-		return fmt.Errorf("hermes attach: event socket path %q is too long", socketPath)
-	}
-	if info, err := os.Lstat(socketPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("hermes attach: refusing to replace non-socket %s", socketPath)
-		}
-		conn, dialErr := net.DialTimeout("unix", socketPath, 150*time.Millisecond)
-		if dialErr == nil {
-			_ = conn.Close()
-			return fmt.Errorf("hermes attach: event socket %s is already in use", socketPath)
-		}
-		if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("hermes attach: removing stale socket: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("hermes attach: checking event socket: %w", err)
-	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	listener, err := startAttachListener(&cfg)
 	if err != nil {
-		return fmt.Errorf("hermes attach: listening on %s: %w", socketPath, err)
+		return err
 	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
-		return fmt.Errorf("hermes attach: securing event socket: %w", err)
-	}
-	if err := verifyAttachSocket(socketPath); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
-		return fmt.Errorf("hermes attach: event socket verification: %w", err)
-	}
+	cleanupListener := func() { listener.close() }
 
 	var sidecar *Sidecar
+	var rt *attachRuntime
 	cfgCopy := cfg
 	cfgCopy.Notify = func() {
 		if sidecar != nil {
 			sidecar.notify()
 		}
+		if rt != nil {
+			select {
+			case rt.pollWake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	core, err := newAttachCore(&cfgCopy, log, state)
 	if err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
+		cleanupListener()
 		return err
 	}
 	host, _ := os.Hostname()
@@ -377,37 +387,47 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 	}
 	sidecar.adapterSocket = cfg.AdapterSocket
 
-	rt := &attachRuntime{
-		cfg:      &cfg,
-		sidecar:  sidecar,
-		core:     core,
-		token:    token,
-		ln:       ln,
-		socket:   socketPath,
-		instance: core.instance,
-		recordAt: cfg.Now(),
-		conns:    make(map[uint64]net.Conn),
+	rt = &attachRuntime{
+		cfg:        &cfg,
+		sidecar:    sidecar,
+		core:       core,
+		token:      token,
+		ln:         listener.ln,
+		transport:  listener.transport,
+		socket:     listener.socket,
+		tokenFile:  listener.tokenFile,
+		credential: listener.credential,
+		instance:   core.instance,
+		recordAt:   cfg.Now(),
+		conns:      make(map[uint64]net.Conn),
+		pollWake:   make(chan struct{}, 1),
 	}
 	conf := ObserverConf{
 		V:               AttachRecordVersion,
 		AgentID:         cfg.AgentID,
+		ServiceName:     cfg.ServiceName,
 		AdapterSocket:   cfg.AdapterSocket,
 		RuntimeDir:      cfg.RuntimeDir,
 		StateDir:        cfg.StateDir,
 		ShimTokenFile:   cfg.ShimTokenFile,
 		HarnessRef:      cfg.HarnessRef,
+		HarnessImage:    cfg.HarnessImage,
+		IdentitySource:  cfg.IdentitySource,
 		Corroborate:     cfg.Corroborate,
 		SupervisorScope: cfg.SupervisorScope,
 	}
 	if err := writeObserverConf(cfg.confPath(), conf); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
+		cleanupListener()
 		return fmt.Errorf("hermes attach: writing observer configuration: %w", err)
 	}
-	rec := newObserverRecord(cfg.AgentID, socketPath, core.instance, core.observerStart, cfg.Now())
+	var rec ObserverRecord
+	if listener.transport == "tcp" {
+		rec = newObserverRecordTCP(cfg.AgentID, listener.address, listener.tokenFile, core.instance, core.observerStart, cfg.Now())
+	} else {
+		rec = newObserverRecord(cfg.AgentID, listener.address, core.instance, core.observerStart, cfg.Now())
+	}
 	if err := writeObserverRecord(cfg.recordPath(), rec); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
+		cleanupListener()
 		return fmt.Errorf("hermes attach: writing discovery record: %w", err)
 	}
 
@@ -433,8 +453,7 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 	<-pollDone
 	rt.wg.Wait()
 	<-endpointDone
-	_ = ln.Close()
-	_ = os.Remove(socketPath)
+	cleanupListener()
 	if cur, err := ReadObserverRecord(cfg.recordPath()); err == nil && cur.ObserverInstance == core.instance {
 		_ = os.Remove(cfg.recordPath())
 	}
@@ -457,7 +476,7 @@ func (rt *attachRuntime) shutdown() {
 
 func (rt *attachRuntime) acceptLoop() {
 	for {
-		conn, err := rt.ln.AcceptUnix()
+		conn, err := rt.ln.Accept()
 		if err != nil {
 			return
 		}
@@ -512,6 +531,43 @@ func (rt *attachRuntime) handleShimConn(conn net.Conn, id uint64) {
 		delete(rt.conns, id)
 		rt.mu.Unlock()
 	}()
+	switch rt.transport {
+	case "tcp":
+		rt.handleTCPShimConn(conn, id)
+	default:
+		rt.handleUnixShimConn(conn, id)
+	}
+}
+
+func (rt *attachRuntime) readShimHello(reader *bufio.Reader, conn net.Conn) (shimHello, bool) {
+	_ = conn.SetReadDeadline(time.Now().Add(rt.cfg.ShimHelloTimeout))
+	line, err := readShimLine(reader, maxShimEventLineBytes)
+	if err != nil {
+		return shimHello{}, false
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	hello, err := parseShimHello(line)
+	if err != nil {
+		return shimHello{}, false
+	}
+	return hello, true
+}
+
+func (rt *attachRuntime) readShimPrelude(reader *bufio.Reader, conn net.Conn) (shimPrelude, bool) {
+	_ = conn.SetReadDeadline(time.Now().Add(rt.cfg.ShimHelloTimeout))
+	line, err := readShimLine(reader, maxShimEventLineBytes)
+	if err != nil {
+		return shimPrelude{}, false
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	prelude, err := parseShimPrelude(line)
+	if err != nil {
+		return shimPrelude{}, false
+	}
+	return prelude, true
+}
+
+func (rt *attachRuntime) handleUnixShimConn(conn net.Conn, id uint64) {
 	peer, err := rt.cfg.PeerCredentials(conn)
 	if err != nil || peer.PID <= 0 || !peer.SameUser() {
 		return
@@ -525,14 +581,8 @@ func (rt *attachRuntime) handleShimConn(conn net.Conn, id uint64) {
 		return
 	}
 	reader := bufio.NewReaderSize(conn, 4096)
-	_ = conn.SetReadDeadline(time.Now().Add(rt.cfg.ShimHelloTimeout))
-	line, err := readShimLine(reader, maxShimEventLineBytes)
-	if err != nil {
-		return
-	}
-	_ = conn.SetReadDeadline(time.Time{})
-	hello, err := parseShimHello(line)
-	if err != nil {
+	hello, ok := rt.readShimHello(reader, conn)
+	if !ok {
 		return
 	}
 	reason := validateShimHello(hello, rt.cfg.AgentID, peer.PID, rt.token)
@@ -540,48 +590,143 @@ func (rt *attachRuntime) handleShimConn(conn net.Conn, id uint64) {
 		rt.reject(conn, reason)
 		return
 	}
-	if !rt.core.confirmShimIdentity(peer.PID, startToken) || !connectionStillOpen(conn) {
+	rt.completeShimConnection(conn, reader, id, peer.PID, "peer_cred", startToken, hello)
+}
+
+func (rt *attachRuntime) handleTCPShimConn(conn net.Conn, id uint64) {
+	if rt.credential != nil {
+		if err := rt.credential.AuthenticateConn(conn); err != nil {
+			rt.cfg.Logger.Warn("event transport token rejected; closing connection")
+			return
+		}
+	}
+	reader := bufio.NewReaderSize(conn, 4096)
+	if rt.cfg.IdentitySource == "token" {
+		// The TCP shim first sends a preliminary PID line (after the
+		// transport token) and then the bracketed shim_hello. Capture T0
+		// before any shim_hello bytes are read.
+		prelude, ok := rt.readShimPrelude(reader, conn)
+		if !ok {
+			rt.reject(conn, shimRejectIdentity)
+			return
+		}
+		startToken, ok := rt.core.captureShimIdentity(prelude.PID)
+		if !ok {
+			rt.reject(conn, shimRejectIdentity)
+			return
+		}
+		hello, ok := rt.readShimHello(reader, conn)
+		if !ok {
+			return
+		}
+		// In token mode the shim claims its own pid and must keep it
+		// consistent between the preliminary PID line and shim_hello.
+		reason := validateShimHello(hello, rt.cfg.AgentID, prelude.PID, rt.token)
+		if reason != "" {
+			rt.reject(conn, reason)
+			return
+		}
+		rt.completeShimConnection(conn, reader, id, prelude.PID, "token", startToken, hello)
+		return
+	}
+	peerPID, err := rt.tcpPeerPID(conn)
+	if err != nil || peerPID <= 0 {
+		r := rt.cfg.Logger
+		r.Warn("TCP shim peer pid lookup failed; closing connection", "error", err)
+		return
+	}
+	startToken, ok := rt.core.captureShimIdentity(peerPID)
+	if !ok {
+		rt.reject(conn, shimRejectIdentity)
+		return
+	}
+	prelude, ok := rt.readShimPrelude(reader, conn)
+	if !ok {
+		rt.reject(conn, shimRejectIdentity)
+		return
+	}
+	if prelude.PID != peerPID {
+		rt.reject(conn, shimRejectIdentity)
+		return
+	}
+	hello, ok := rt.readShimHello(reader, conn)
+	if !ok {
+		return
+	}
+	reason := validateShimHello(hello, rt.cfg.AgentID, peerPID, rt.token)
+	if reason != "" {
+		rt.reject(conn, reason)
+		return
+	}
+	rt.completeShimConnection(conn, reader, id, peerPID, "peer_cred", startToken, hello)
+}
+
+func (rt *attachRuntime) tcpPeerPID(conn net.Conn) (int, error) {
+	if rt.cfg.testTCPPeerPID != nil {
+		return rt.cfg.testTCPPeerPID(conn)
+	}
+	return resolveTCPPeerPID(conn)
+}
+
+func (rt *attachRuntime) completeShimConnection(conn net.Conn, reader *bufio.Reader, id uint64, pid int, source, startToken string, hello shimHello) {
+	if !rt.core.confirmShimIdentity(pid, startToken) || !connectionStillOpen(conn) {
 		rt.reject(conn, shimRejectIdentity)
 		return
 	}
 	now := rt.cfg.Now()
-	identity := AttachIdentity{PID: peer.PID, StartToken: startToken, StartedAt: now}
+	identity := AttachIdentity{PID: pid, StartToken: startToken, StartedAt: now}
 	nonce, err := randomHexBytes(16)
 	if err != nil {
 		return
 	}
 	corroborated := false
-	switch rt.cfg.Corroborate {
-	case CorroborateOff:
-		// Skip supervisor lookup entirely.
-	case CorroborateRequired, CorroboratePreferred:
-		ok, cerr := rt.cfg.Supervisor.Corroborate(peer.PID, rt.cfg.HarnessRef)
+	if source == "token" {
+		// Token-mode identity has no kernel peer pid, so supervisor
+		// corroboration is mandatory regardless of --corroborate.
+		ok, cerr := rt.cfg.Supervisor.Corroborate(pid, rt.cfg.HarnessRef)
 		if cerr != nil {
-			rt.cfg.Logger.Warn("supervisor corroboration unreadable", "peer_pid", peer.PID, "harness_ref", rt.cfg.HarnessRef, "error", cerr)
+			rt.cfg.Logger.Warn("supervisor corroboration unreadable", "peer_pid", pid, "harness_ref", rt.cfg.HarnessRef, "error", cerr)
 			ok = false
 		}
 		if !ok {
-			if rt.cfg.Corroborate == CorroborateRequired {
-				rt.cfg.Logger.Warn("shim identity rejected: not corroborated by supervisor", "peer_pid", peer.PID, "harness_ref", rt.cfg.HarnessRef)
-				rt.reject(conn, shimRejectIdentity)
-				return
+			rt.cfg.Logger.Warn("token shim identity rejected: not corroborated by supervisor", "peer_pid", pid, "harness_ref", rt.cfg.HarnessRef)
+			rt.reject(conn, shimRejectIdentity)
+			return
+		}
+		corroborated = true
+	} else {
+		switch rt.cfg.Corroborate {
+		case CorroborateOff:
+			// Skip supervisor lookup entirely.
+		case CorroborateRequired, CorroboratePreferred:
+			ok, cerr := rt.cfg.Supervisor.Corroborate(pid, rt.cfg.HarnessRef)
+			if cerr != nil {
+				rt.cfg.Logger.Warn("supervisor corroboration unreadable", "peer_pid", pid, "harness_ref", rt.cfg.HarnessRef, "error", cerr)
+				ok = false
 			}
-			rt.cfg.Logger.Warn("shim identity bound without supervisor corroboration", "peer_pid", peer.PID, "harness_ref", rt.cfg.HarnessRef)
-		} else {
-			corroborated = true
+			if !ok {
+				if rt.cfg.Corroborate == CorroborateRequired {
+					rt.cfg.Logger.Warn("shim identity rejected: not corroborated by supervisor", "peer_pid", pid, "harness_ref", rt.cfg.HarnessRef)
+					rt.reject(conn, shimRejectIdentity)
+					return
+				}
+				rt.cfg.Logger.Warn("shim identity bound without supervisor corroboration", "peer_pid", pid, "harness_ref", rt.cfg.HarnessRef)
+			} else {
+				corroborated = true
+			}
 		}
 	}
-	outcome, oldID, hadOld := rt.core.admitShimConnectionCorroborated(identity, "peer_cred", id, nonce, now, corroborated,
+	outcome, oldID, hadOld := rt.core.admitShimConnectionCorroborated(identity, source, id, nonce, now, corroborated,
 		func() { rt.sidecar.attachResetEvents(now, true) },
 		func() { rt.sidecar.attachNoteShimConnected() })
 	switch outcome {
 	case bindConflict:
 		rt.core.notifyChange()
-		rt.cfg.Logger.Warn("shim identity conflict rejected", "peer_pid", peer.PID, "peer_start_token", startToken)
+		rt.cfg.Logger.Warn("shim identity conflict rejected", "peer_pid", pid, "peer_start_token", startToken)
 		rt.reject(conn, shimRejectConflict)
 		return
 	case bindPersistFailed:
-		rt.cfg.Logger.Error("shim binding rejected because observer state could not be persisted", "peer_pid", peer.PID)
+		rt.cfg.Logger.Error("shim binding rejected because observer state could not be persisted", "peer_pid", pid)
 		rt.reject(conn, shimRejectIdentity)
 		return
 	}
@@ -647,20 +792,73 @@ func (rt *attachRuntime) handleShimConn(conn net.Conn, id uint64) {
 func (rt *attachRuntime) pollLoop(ctx context.Context) {
 	ticker := time.NewTicker(rt.cfg.PollInterval)
 	defer ticker.Stop()
+	type exitKey struct {
+		pid   int
+		token string
+	}
+	wake := make(chan struct{}, 1)
+	var watchStop chan struct{}
+	var watchKey exitKey
+	stopWatcher := func() {
+		if watchStop != nil {
+			close(watchStop)
+			watchStop = nil
+		}
+		watchKey = exitKey{}
+	}
+	defer stopWatcher()
+	reconcileWatcher := func() {
+		watcher, ok := rt.cfg.IdentityReader.(ExitWatcher)
+		if !ok {
+			return
+		}
+		snap := rt.core.snapshot()
+		var key exitKey
+		if snap.Bound != nil {
+			key = exitKey{pid: snap.Bound.Identity.PID, token: snap.Bound.Identity.StartToken}
+		}
+		if key == watchKey {
+			return
+		}
+		stopWatcher()
+		if key.pid <= 0 {
+			return
+		}
+		watchKey = key
+		watchStop = make(chan struct{})
+		stop := watchStop
+		go func(k exitKey) {
+			if watcher.WaitExit(k.pid, k.token, stop) {
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
+		}(key)
+	}
+	pollOnce := func() {
+		now := rt.cfg.Now()
+		exited, activeID := rt.core.pollExitAndReset(now, func() {
+			rt.sidecar.attachResetEvents(now, false)
+		}, func() {
+			rt.sidecar.attachNoteShimDisconnected()
+		})
+		if exited && activeID != 0 {
+			rt.closeConn(activeID)
+		}
+		reconcileWatcher()
+	}
+	reconcileWatcher()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := rt.cfg.Now()
-			exited, activeID := rt.core.pollExitAndReset(now, func() {
-				rt.sidecar.attachResetEvents(now, false)
-			}, func() {
-				rt.sidecar.attachNoteShimDisconnected()
-			})
-			if exited && activeID != 0 {
-				rt.closeConn(activeID)
-			}
+			pollOnce()
+		case <-wake:
+			pollOnce()
+		case <-rt.pollWake:
+			pollOnce()
 		}
 	}
 }

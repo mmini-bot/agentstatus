@@ -19,6 +19,7 @@ import (
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 func shortRuntimeDir(t *testing.T) string {
@@ -34,6 +35,43 @@ func shortRuntimeDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
+}
+
+func assertPrivateFile(t *testing.T, path string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err := socketauth.VerifyPrivateFile(path); err != nil {
+			t.Fatalf("%s lacks owner-only Windows ACL: %v", path, err)
+		}
+		return
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0600", path, info.Mode().Perm())
+	}
+}
+
+func assertPrivateDir(t *testing.T, path string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err := socketauth.VerifyPrivateDir(path); err != nil {
+			t.Fatalf("%s lacks owner-only Windows directory ACL: %v", path, err)
+		}
+		return
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%s is not a directory", path)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("%s mode = %04o, want 0700", path, info.Mode().Perm())
+	}
 }
 
 func TestDefaultRuntimeDirShortOnDarwin(t *testing.T) {
@@ -105,26 +143,14 @@ func TestServeLongAgentIDBindsAdapterSocket(t *testing.T) {
 	if got := len(layout.AdapterSocket); got > unixSocketPathLimit() {
 		t.Fatalf("adapter socket path length = %d, want <= %d", got, unixSocketPathLimit())
 	}
-	info, err := os.Stat(layout.AdapterSocket)
-	if err != nil {
-		t.Fatalf("adapter socket missing: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("adapter socket mode = %o, want 600", info.Mode().Perm())
-	}
+	assertPrivateFile(t, layout.AdapterSocket)
 	conn, err := net.DialTimeout("unix", layout.AdapterSocket, time.Second)
 	if err != nil {
 		t.Fatalf("dial adapter socket: %v", err)
 	}
 	_ = conn.Close()
 	for _, dir := range []string{runtimeDir, layout.AgentDir} {
-		st, err := os.Stat(dir)
-		if err != nil {
-			t.Fatalf("stat runtime directory %s: %v", dir, err)
-		}
-		if st.Mode().Perm() != 0o700 {
-			t.Errorf("runtime directory %s mode = %o, want 700", dir, st.Mode().Perm())
-		}
+		assertPrivateDir(t, dir)
 	}
 }
 
@@ -242,20 +268,8 @@ func TestServePersistenceReloadAndNoSensitiveDataOnDisk(t *testing.T) {
 		t.Errorf("snapshot before restart = %+v / %+v", snap.Runtime, snap.Progress)
 	}
 
-	info, err := os.Stat(layout.StateFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("state file mode = %o, want 600", info.Mode().Perm())
-	}
-	dirInfo, err := os.Stat(layout.AgentDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dirInfo.Mode().Perm() != 0o700 {
-		t.Errorf("agent runtime dir mode = %o, want 700", dirInfo.Mode().Perm())
-	}
+	assertPrivateFile(t, layout.StateFile)
+	assertPrivateDir(t, layout.AgentDir)
 	raw, err := os.ReadFile(layout.StateFile)
 	if err != nil {
 		t.Fatal(err)
@@ -382,13 +396,7 @@ func TestEndpointExclusiveOwnershipAndIdentityRecord(t *testing.T) {
 	if identity.AgentID != cfg.AgentID || identity.PID != os.Getpid() || identity.Start != startToken || identity.Address != ep.Addr() {
 		t.Fatalf("identity = %+v, want agent=%s pid=%d start=%s addr=%s", identity, cfg.AgentID, os.Getpid(), startToken, ep.Addr())
 	}
-	info, err := os.Stat(layout.IdentityFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("identity file mode = %o, want 600", info.Mode().Perm())
-	}
+	assertPrivateFile(t, layout.IdentityFile)
 	// A second endpoint for the same agent must fail without disturbing the
 	// first endpoint's sockets or listener.
 	if ep2, err := Start(context.Background(), cfg, nil); err == nil {

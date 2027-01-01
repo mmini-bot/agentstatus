@@ -564,6 +564,198 @@ class AttachShimTest(unittest.TestCase):
         self.assertTrue(saw_tool, "authenticated fallback handshake did not deliver tool_start")
         conn.close()
 
+    def make_tcp_record(self, state_root, agent_id, transport_token="f" * 64, host="127.0.0.1"):
+        agent_dir = os.path.join(state_root, "agents", agent_id)
+        os.makedirs(agent_dir, mode=0o700, exist_ok=True)
+        os.chmod(agent_dir, 0o700)
+        token_path = os.path.join(agent_dir, "event.token")
+        write_file(token_path, transport_token + "\n", 0o600)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, 0))
+        srv.listen(4)
+        self.servers.append(srv)
+        addr = "127.0.0.1:%d" % srv.getsockname()[1]
+        if host != "127.0.0.1":
+            addr = "%s:%d" % (host, srv.getsockname()[1])
+        rec = {
+            "v": 1,
+            "agent_id": agent_id,
+            "transport": "tcp",
+            "address": addr,
+            "token_file": token_path,
+            "observer_instance": "c" * 32,
+            "observer_pid": os.getpid(),
+            "observer_start_token": "3",
+            "written_at": "2026-12-27T09:00:00Z",
+        }
+        rec_path = os.path.join(agent_dir, "observer.json")
+        write_file(rec_path, json.dumps(rec), 0o600)
+        return rec_path, token_path, transport_token, srv, rec
+
+    def test_tcp_record_validation_and_windows_transport(self):
+        state_root = self.tempdir()
+        rec_path, token_path, token, _, rec = self.make_tcp_record(state_root, "agent-tcp")
+        mod = self.load_plugin(config=None, state_root=state_root)
+        # Unix shims reject TCP discovery records outright: tcp is Windows-only.
+        with self.assertRaises(Exception):
+            mod._attach_read_record(rec_path)
+        # Transport token file permissions are still enforced on Unix.
+        write_file(token_path, "not-a-token\n", 0o600)
+        with self.assertRaises(Exception):
+            mod._attach_read_transport_token(token_path)
+        write_file(token_path, token + "\n", 0o644)
+        with self.assertRaises(Exception):
+            mod._attach_read_transport_token(token_path)
+        write_file(token_path, token + "\n", 0o600)
+        self.assertEqual(mod._attach_read_transport_token(token_path), token)
+
+        old_platform = sys.platform
+        try:
+            sys.platform = "win32"
+            good = mod._attach_read_record(rec_path)
+            self.assertEqual(good["transport"], "tcp")
+            self.assertEqual(good["address"], rec["address"])
+            self.assertEqual(good["token_file"], token_path)
+            self.assertEqual(mod._attach_read_transport_token(token_path), token)
+
+            # Missing token_file, non-numeric/non-IPv4/non-loopback addresses,
+            # and malformed tokens fail closed.
+            missing = dict(rec)
+            missing.pop("token_file")
+            write_file(rec_path, json.dumps(missing), 0o600)
+            with self.assertRaises(Exception):
+                mod._attach_read_record(rec_path)
+            for bad_addr in (
+                "192.0.2.1:53122",
+                "localhost:53122",
+                "[::1]:53122",
+                "::1:53122",
+                "127.000.000.001:53122",
+            ):
+                nonloop = dict(rec)
+                nonloop["address"] = bad_addr
+                write_file(rec_path, json.dumps(nonloop), 0o600)
+                with self.assertRaises(Exception):
+                    mod._attach_read_record(rec_path)
+            write_file(rec_path, json.dumps(rec), 0o600)
+            write_file(token_path, "not-a-token\n", 0o600)
+            with self.assertRaises(Exception):
+                mod._attach_read_transport_token(token_path)
+            write_file(token_path, token + "\n", 0o600)
+
+            # On Windows the shim rejects unix records and accepts tcp records.
+            _, _, _, _ = self.make_record(state_root, "agent-unix")
+            unix_path = os.path.join(state_root, "agents", "agent-unix", "observer.json")
+            with self.assertRaises(Exception):
+                mod._attach_read_record(unix_path)
+            self.assertEqual(mod._attach_read_record(rec_path)["transport"], "tcp")
+        finally:
+            sys.platform = old_platform
+
+    def test_tcp_attach_handshake_token_presentation_and_reconnect(self):
+        state_root = self.tempdir()
+        token1 = "1" * 64
+        rec_path, token_path, _, srv1, rec = self.make_tcp_record(state_root, "agent-tcp-hs", token1)
+        cfg = {
+            "protocol": "shim-v1",
+            "agent_id": "agent-tcp-hs",
+            "observer_rendezvous": state_root,
+            "shim_token": TOKEN_BACKOFF,
+        }
+        old_platform = sys.platform
+        sys.platform = "win32"
+        try:
+            mod = self.load_plugin(
+                config=cfg,
+                state_root=state_root,
+                consts={
+                    "_ATTACH_BACKOFF_MIN = 0.5": "_ATTACH_BACKOFF_MIN = 0.05",
+                    "_ATTACH_BACKOFF_MAX = 10.0": "_ATTACH_BACKOFF_MAX = 0.2",
+                    "_ATTACH_PING_INTERVAL = 5.0": "_ATTACH_PING_INTERVAL = 0.05",
+                },
+            )
+            self.assertEqual(mod._attach_resolve_target()["transport"], "tcp")
+            srv1.settimeout(2.0)
+            conn, _ = srv1.accept()
+            conn.settimeout(2.0)
+            f = conn.makefile("rwb", buffering=0)
+            presented = f.readline().decode("utf-8").strip()
+            self.assertEqual(presented, token1)
+            prelude = json.loads(f.readline().decode("utf-8"))
+            self.assertEqual(prelude["type"], "shim_pid")
+            self.assertEqual(prelude["v"], 1)
+            self.assertEqual(prelude["pid"], os.getpid())
+            hello = json.loads(f.readline().decode("utf-8"))
+            self.assertEqual(hello["type"], "shim_hello")
+            self.assertEqual(hello["agent_id"], "agent-tcp-hs")
+            self.assertEqual(hello["pid"], os.getpid())
+            self.assertEqual(hello["shim_token"], TOKEN_BACKOFF)
+            self.assertEqual(hello["transport_token"], token1)
+            f.write((json.dumps({
+                "type": "shim_welcome", "v": 1,
+                "observer_instance": rec["observer_instance"], "bound": True,
+            }) + "\n").encode("utf-8"))
+            handlers = {t: fn for t, fn in mod.plugin.handlers}
+            event = types.SimpleNamespace(session_id="chat-tcp", tool_name="terminal")
+            handlers[mod.tool.started](HookContext(), event)
+            saw_event = False
+            saw_ping = False
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not (saw_event and saw_ping):
+                line = f.readline()
+                if not line:
+                    break
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("type") == "shim_ping":
+                    saw_ping = True
+                elif msg.get("ev") == "tool_start":
+                    saw_event = True
+            self.assertTrue(saw_event, "tcp transport did not deliver queued event")
+            self.assertTrue(saw_ping, "tcp transport did not deliver shim_ping")
+            f.close()
+            conn.close()
+            srv1.close()
+
+            # Observer restarts with a new port and token; the shim re-reads both.
+            token2 = "2" * 64
+            _, token_path2, _, srv2, rec2 = self.make_tcp_record(state_root, "agent-tcp-hs", token2)
+            self.assertEqual(rec_path, os.path.join(state_root, "agents", "agent-tcp-hs", "observer.json"))
+            self.assertEqual(token_path, token_path2)
+            srv2.settimeout(2.0)
+            conn2, _ = srv2.accept()
+            conn2.settimeout(2.0)
+            f2 = conn2.makefile("rwb", buffering=0)
+            self.assertEqual(f2.readline().decode("utf-8").strip(), token2)
+            prelude2 = json.loads(f2.readline().decode("utf-8"))
+            self.assertEqual(prelude2["type"], "shim_pid")
+            self.assertEqual(prelude2["pid"], os.getpid())
+            hello2 = json.loads(f2.readline().decode("utf-8"))
+            self.assertEqual(hello2["shim_token"], TOKEN_BACKOFF)
+            self.assertEqual(hello2["transport_token"], token2)
+            self.assertNotEqual(rec2["address"], rec["address"])
+            f2.write((json.dumps({
+                "type": "shim_welcome", "v": 1,
+                "observer_instance": rec2["observer_instance"], "bound": True,
+            }) + "\n").encode("utf-8"))
+            handlers = {t: fn for t, fn in mod.plugin.handlers}
+            handlers[mod.tool.finished](HookContext(), types.SimpleNamespace(
+                session_id="chat-tcp", tool_name="terminal", ok=True))
+            saw_event2 = False
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not saw_event2:
+                line = f2.readline()
+                if not line:
+                    break
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("ev") == "tool_end":
+                    saw_event2 = True
+            self.assertTrue(saw_event2, "reconnected tcp transport did not deliver event")
+            f2.close()
+            conn2.close()
+        finally:
+            sys.platform = old_platform
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,9 @@ func TestM8ObserverControlSocketStartupSafety(t *testing.T) {
 	})
 
 	t.Run("non owner-only directory is rejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix directory mode enforcement")
+		}
 		dir := shortRuntimeDir(t)
 		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatal(err)

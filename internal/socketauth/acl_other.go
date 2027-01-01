@@ -12,6 +12,8 @@ func verifyTokenFile(path string) error { return nil }
 
 func securePrivateDir(dir string) error { return os.Chmod(dir, 0o700) }
 
+func verifyPrivateDir(dir string) error { return nil }
+
 func createPrivateTempFile(dir, pattern string) (*os.File, error) {
 	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {

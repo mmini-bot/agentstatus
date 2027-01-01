@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -23,8 +24,11 @@ func hermesAttachCLI(args []string, stdout, stderr io.Writer) int {
 	runtimeDir := fs.String("runtime-dir", "", "short private runtime directory for the event socket (default /tmp/agentstatus-<uid>)")
 	stateDir := fs.String("state-dir", "", "observer state directory (default platform state directory)")
 	shimTokenFile := fs.String("shim-token-file", "", "owner-only file holding the per-install shim token")
-	corroborate := fs.String("corroborate", hermesadapter.DefaultCorroborateMode, "supervisor corroboration mode: required, preferred, or off")
+	corroborate := fs.String("corroborate", hermesadapter.DefaultCorroborateModeForPlatform(runtime.GOOS), "supervisor corroboration mode: required, preferred, or off")
 	harnessRef := fs.String("harness-ref", "", "supervisor reference for corroboration (systemd unit or launchd label)")
+	harnessImage := fs.String("harness-image", "", "Windows expected harness executable path glob for corroboration")
+	identitySource := fs.String("identity-source", "", "Windows peer identity source: token (default: TCP owner table)")
+	serviceName := fs.String("service-name", "", "observer service name used for Windows task lookup")
 	supervisorScope := fs.String("supervisor-scope", "", "systemd scope hint for corroboration: user, system, or empty (auto)")
 	fs.Usage = func() {
 		fmt.Fprint(stdout, `Usage: agentstatus adapter hermes attach --agent-id ID --adapter-socket PATH --runtime-dir DIR --shim-token-file PATH --harness-ref NAME [--corroborate required|preferred|off] [--state-dir DIR]
@@ -98,6 +102,9 @@ Flags:
 		StateDir:        *stateDir,
 		ShimTokenFile:   *shimTokenFile,
 		HarnessRef:      *harnessRef,
+		HarnessImage:    *harnessImage,
+		IdentitySource:  *identitySource,
+		ServiceName:     *serviceName,
 		Corroborate:     mode,
 		SupervisorScope: *supervisorScope,
 		Logger:          logger,

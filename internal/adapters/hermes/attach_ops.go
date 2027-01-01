@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/mmini-bot/agentstatus/internal/serve"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 const (
@@ -32,6 +33,8 @@ type ObserverServiceConfig struct {
 	AdapterSocket   string
 	ShimTokenFile   string
 	HarnessRef      string
+	HarnessImage    string
+	IdentitySource  string
 	Corroborate     string
 	StateDir        string
 	Scope           string
@@ -39,6 +42,8 @@ type ObserverServiceConfig struct {
 	ServiceUser     string
 	Binary          string
 	HomeDir         string
+	WindowsUser     string
+	LocalAppData    string
 	UID             int
 	Platform        string
 }
@@ -71,17 +76,22 @@ func (c *ObserverServiceConfig) withDefaults() error {
 	if c.HarnessRef == "" {
 		return errors.New("--harness-ref is required")
 	}
+	c.HarnessImage = strings.TrimSpace(c.HarnessImage)
+	c.IdentitySource = strings.ToLower(strings.TrimSpace(c.IdentitySource))
+	if c.IdentitySource != "" && c.IdentitySource != "token" && c.IdentitySource != "peer_cred" {
+		return fmt.Errorf("invalid identity source %q (want token)", c.IdentitySource)
+	}
+	if c.Platform == "" {
+		c.Platform = runtime.GOOS
+	}
 	if strings.TrimSpace(c.Corroborate) == "" {
-		c.Corroborate = DefaultCorroborateMode
+		c.Corroborate = defaultCorroborateModeForPlatform(c.Platform)
 	}
 	mode, err := ParseCorroborateMode(c.Corroborate)
 	if err != nil {
 		return err
 	}
 	c.Corroborate = mode
-	if c.Platform == "" {
-		c.Platform = runtime.GOOS
-	}
 	if c.Scope == "" {
 		c.Scope = ObserverServiceScopeUser
 	}
@@ -93,19 +103,31 @@ func (c *ObserverServiceConfig) withDefaults() error {
 	if c.Platform == "darwin" && c.Scope == ObserverServiceScopeSystem {
 		return errors.New("system scope is not supported for launchd LaunchAgents")
 	}
-	if c.Binary == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return fmt.Errorf("resolving current executable: %w", err)
-		}
-		c.Binary = exe
-	}
 	if c.HomeDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return fmt.Errorf("resolving home directory: %w", err)
 		}
 		c.HomeDir = home
+	}
+	if c.Platform == "windows" {
+		if c.LocalAppData == "" {
+			c.LocalAppData = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+		}
+		if c.LocalAppData == "" {
+			c.LocalAppData = filepath.Join(c.HomeDir, "AppData", "Local")
+		}
+	}
+	if c.Binary == "" {
+		if c.Platform == "windows" {
+			c.Binary = WindowsDefaultBinaryPath(c.effectiveLocalAppData())
+		} else {
+			exe, err := os.Executable()
+			if err != nil {
+				return fmt.Errorf("resolving current executable: %w", err)
+			}
+			c.Binary = exe
+		}
 	}
 	if c.UID == 0 {
 		c.UID = os.Getuid()
@@ -170,6 +192,9 @@ func validateHarnessRef(platform, ref string) error {
 			}
 			continue
 		}
+		if platform == "windows" && (c == '\\' || c == '/') {
+			continue
+		}
 		if !ok {
 			return fmt.Errorf("harness reference %q contains invalid character %q", ref, c)
 		}
@@ -217,10 +242,14 @@ func validateObserverServiceFields(c *ObserverServiceConfig) error {
 		{"adapter_socket", c.AdapterSocket},
 		{"shim_token_file", c.ShimTokenFile},
 		{"harness_ref", c.HarnessRef},
+		{"harness_image", c.HarnessImage},
+		{"identity_source", c.IdentitySource},
 		{"state_dir", c.StateDir},
 		{"service_user", c.ServiceUser},
 		{"binary", c.Binary},
 		{"home_dir", c.HomeDir},
+		{"windows_user", c.WindowsUser},
+		{"local_app_data", c.LocalAppData},
 		{"corroborate", c.Corroborate},
 		{"scope", c.Scope},
 		{"supervisor_scope", c.SupervisorScope},
@@ -320,6 +349,17 @@ func (c ObserverServiceConfig) AttachArgs() []string {
 	}
 	if c.SupervisorScope != "" {
 		args = append(args, "--supervisor-scope", c.SupervisorScope)
+	}
+	if c.Platform == "windows" {
+		if c.ServiceName != "" {
+			args = append(args, "--service-name", c.ServiceName)
+		}
+		if c.IdentitySource != "" {
+			args = append(args, "--identity-source", c.IdentitySource)
+		}
+		if c.HarnessImage != "" {
+			args = append(args, "--harness-image", c.HarnessImage)
+		}
 	}
 	return args
 }
@@ -590,6 +630,12 @@ func (opts InstallObserverOptions) serviceActive(cfg ObserverServiceConfig) (boo
 		} else {
 			return false, err
 		}
+	case "windows":
+		exists, err := windowsTaskExists(opts.Runner, cfg.WindowsTaskName())
+		if err != nil {
+			return false, err
+		}
+		return exists, nil
 	default:
 		return false, nil
 	}
@@ -728,6 +774,47 @@ func InstallObserverService(opts InstallObserverOptions) (InstallObserverResult,
 				Display: "systemctl --user enable --now " + unit,
 			})
 		}
+	case "windows":
+		if err := cfg.withDefaults(); err != nil {
+			return res, err
+		}
+		content, err = RenderWindowsTaskXML(cfg)
+		if err != nil {
+			return res, err
+		}
+		path = cfg.WindowsTaskXMLPath()
+		createCmd, err := windowsTaskCreateCommand(cfg, opts.Force)
+		if err != nil {
+			return res, err
+		}
+		runCmd, err := windowsTaskRunCommand(cfg)
+		if err != nil {
+			return res, err
+		}
+		if cfg.Scope == ObserverServiceScopeSystem {
+			// System scope on Windows only prints the XML and exact schtasks
+			// commands; it never writes or executes anything.
+			res.TargetPath = path
+			res.Content = content
+			res.Files = []string{path}
+			commands := []string{createCmd.Display}
+			if opts.Start || (opts.Plan && !opts.PlanWithoutStart) {
+				commands = append(commands, runCmd.Display)
+			}
+			res.Commands = commands
+			fmt.Fprintf(opts.Out, "file: %s\n%s", path, content)
+			for _, c := range commands {
+				fmt.Fprintln(opts.Out, c)
+			}
+			return res, nil
+		}
+		dirs = []string{filepath.Dir(path)}
+		if opts.Start || opts.Reload || opts.Plan {
+			cmds = append(cmds, createCmd)
+		}
+		if opts.Start || (opts.Plan && !opts.PlanWithoutStart) {
+			cmds = append(cmds, runCmd)
+		}
 	default:
 		return res, fmt.Errorf("observer service installation is not supported on %s", cfg.Platform)
 	}
@@ -766,6 +853,9 @@ func InstallObserverService(opts InstallObserverOptions) (InstallObserverResult,
 		// activation after a previous definition-write-then-activation failure.
 		for _, c := range cmds {
 			if err := opts.Runner(opts.Stdout, opts.Stderr, c.Name, c.Args...); err != nil {
+				if cfg.Platform == "windows" {
+					return res, fmt.Errorf("registering observer scheduled task %s with schtasks failed: %w", cfg.WindowsTaskName(), err)
+				}
 				return res, err
 			}
 		}
@@ -807,6 +897,9 @@ func InstallObserverService(opts InstallObserverOptions) (InstallObserverResult,
 			continue
 		}
 		if err := opts.Runner(opts.Stdout, opts.Stderr, c.Name, c.Args...); err != nil {
+			if cfg.Platform == "windows" {
+				return res, fmt.Errorf("registering observer scheduled task %s with schtasks failed: %w", cfg.WindowsTaskName(), err)
+			}
 			return res, err
 		}
 	}
@@ -831,6 +924,8 @@ type MigrateOptions struct {
 	AdapterSocket   string
 	ShimTokenFile   string
 	HarnessRef      string
+	HarnessImage    string
+	IdentitySource  string
 	ServiceName     string
 	Corroborate     string
 	StateDirSet     bool
@@ -839,6 +934,8 @@ type MigrateOptions struct {
 	ServiceUser     string
 	Binary          string
 	HomeDir         string
+	WindowsUser     string
+	LocalAppData    string
 	UID             int
 	Platform        string
 	Out             io.Writer
@@ -871,9 +968,22 @@ func resolvePluginDir(opts *MigrateOptions) string {
 			home = h
 		}
 	}
+	local := strings.TrimSpace(opts.LocalAppData)
+	if local == "" {
+		local = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	}
+	if local == "" && home != "" {
+		local = filepath.Join(home, "AppData", "Local")
+	}
 	var candidates []string
 	if hh := strings.TrimSpace(os.Getenv("HERMES_HOME")); hh != "" {
 		candidates = append(candidates, filepath.Join(hh, "plugins", "agentstatus"))
+	}
+	if opts.Platform == "windows" && local != "" {
+		candidates = append(candidates,
+			filepath.Join(local, "hermes", "plugins", "agentstatus"),
+			filepath.Join(local, "Programs", "hermes", "plugins", "agentstatus"),
+		)
 	}
 	if home != "" {
 		candidates = append(candidates,
@@ -933,11 +1043,22 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 	if opts.UID == 0 {
 		opts.UID = os.Getuid()
 	}
+	if opts.Platform == "windows" {
+		if opts.LocalAppData == "" {
+			opts.LocalAppData = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+		}
+		if opts.LocalAppData == "" && opts.HomeDir != "" {
+			opts.LocalAppData = filepath.Join(opts.HomeDir, "AppData", "Local")
+		}
+	}
 
 	// Prefer values from an existing observer.conf.json when flags are absent.
 	var existingConf ObserverConf
 	confKnown := false
 	defaultState := DefaultAttachStateDir()
+	if opts.Platform == "windows" && opts.LocalAppData != "" {
+		defaultState = filepath.Join(opts.LocalAppData, AttachServiceName)
+	}
 	if opts.StateDir == "" {
 		opts.StateDir = defaultState
 	}
@@ -958,6 +1079,15 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 		if opts.HarnessRef == "" {
 			opts.HarnessRef = existingConf.HarnessRef
 		}
+		if opts.HarnessImage == "" {
+			opts.HarnessImage = existingConf.HarnessImage
+		}
+		if opts.IdentitySource == "" {
+			opts.IdentitySource = existingConf.IdentitySource
+		}
+		if opts.ServiceName == "" {
+			opts.ServiceName = existingConf.ServiceName
+		}
 		if opts.Corroborate == "" {
 			opts.Corroborate = existingConf.Corroborate
 		}
@@ -966,7 +1096,11 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 		}
 	}
 	if opts.RuntimeDir == "" {
-		opts.RuntimeDir = DefaultAttachRuntimeDir()
+		if opts.Platform == "windows" && opts.LocalAppData != "" {
+			opts.RuntimeDir = filepath.Join(opts.LocalAppData, AttachServiceName, "runtime")
+		} else {
+			opts.RuntimeDir = DefaultAttachRuntimeDir()
+		}
 	}
 	if opts.ServiceName == "" {
 		opts.ServiceName = "agentstatus"
@@ -979,7 +1113,7 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 		}
 	}
 	if opts.Corroborate == "" {
-		opts.Corroborate = DefaultCorroborateMode
+		opts.Corroborate = defaultCorroborateModeForPlatform(opts.Platform)
 	}
 	if opts.Scope == "" {
 		opts.Scope = ObserverServiceScopeUser
@@ -1039,6 +1173,8 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 		AdapterSocket:   opts.AdapterSocket,
 		ShimTokenFile:   opts.ShimTokenFile,
 		HarnessRef:      opts.HarnessRef,
+		HarnessImage:    opts.HarnessImage,
+		IdentitySource:  opts.IdentitySource,
 		Corroborate:     opts.Corroborate,
 		StateDir:        opts.StateDir,
 		Scope:           opts.Scope,
@@ -1046,6 +1182,8 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 		ServiceUser:     opts.ServiceUser,
 		Binary:          opts.Binary,
 		HomeDir:         opts.HomeDir,
+		WindowsUser:     opts.WindowsUser,
+		LocalAppData:    opts.LocalAppData,
 		UID:             opts.UID,
 		Platform:        opts.Platform,
 	}
@@ -1137,7 +1275,7 @@ func RunMigrate(opts MigrateOptions) (MigrateResult, error) {
 		if err := writeFileAtomic(opts.ShimTokenFile, []byte(token+"\n"), 0o600); err != nil {
 			return res, fmt.Errorf("writing shim token file: %w", err)
 		}
-	} else if info, statErr := os.Lstat(opts.ShimTokenFile); statErr == nil && info.Mode().Perm() != 0o600 {
+	} else if info, statErr := os.Lstat(opts.ShimTokenFile); statErr == nil && platformModeChecksEnabled() && info.Mode().Perm() != 0o600 {
 		if err := os.Chmod(opts.ShimTokenFile, 0o600); err != nil {
 			return res, err
 		}
@@ -1208,6 +1346,15 @@ func prepareObserverServiceConfig(cfg ObserverServiceConfig) (ObserverServiceCon
 			return cfg, "", "", err
 		}
 		return cfg, content, cfg.SystemdUnitPath(), nil
+	case "windows":
+		if err := cfg.withDefaults(); err != nil {
+			return cfg, "", "", err
+		}
+		content, err := RenderWindowsTaskXML(cfg)
+		if err != nil {
+			return cfg, "", "", err
+		}
+		return cfg, content, cfg.WindowsTaskXMLPath(), nil
 	default:
 		return cfg, "", "", fmt.Errorf("observer service installation is not supported on %s", cfg.Platform)
 	}
@@ -1243,9 +1390,9 @@ func canonicalTargetPath(path, platform string) string {
 	if abs, err := filepath.Abs(path); err == nil {
 		clean = filepath.Clean(abs)
 	}
-	if platform == "darwin" {
-		// Default macOS volumes are case-insensitive, so fold case to catch
-		// collisions such as Logs/AGENTSTATUS and Logs/agentstatus.
+	if platform == "darwin" || platform == "windows" {
+		// Default macOS and Windows volumes are case-insensitive, so fold
+		// case to catch collisions such as Logs/AGENTSTATUS and Logs/agentstatus.
 		clean = strings.ToLower(clean)
 	}
 	return clean
@@ -1306,6 +1453,9 @@ func preflightDirectory(path, label string, mustExist bool) error {
 		if !info.IsDir() {
 			return fmt.Errorf("%s %s is not a directory", label, cur)
 		}
+		if !platformModeChecksEnabled() {
+			return nil
+		}
 		owned := checkOwnerUID(cur, info) == nil
 		if !missing && !owned {
 			return fmt.Errorf("%s %s is not owned by the current user", label, cur)
@@ -1333,11 +1483,68 @@ func preflightExistingFile(path, label string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return fmt.Errorf("%s %s is not a regular file", label, path)
 	}
+	if !platformModeChecksEnabled() {
+		if runtime.GOOS == "windows" {
+			f, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				return fmt.Errorf("%s %s is not writable: %w", label, path, err)
+			}
+			_ = f.Close()
+		}
+		return nil
+	}
 	if err := checkOwnerUID(path, info); err != nil {
 		return fmt.Errorf("%s: %w", label, err)
 	}
 	if info.Mode().Perm()&0o200 == 0 {
 		return fmt.Errorf("%s %s is not writable (mode %04o)", label, path, info.Mode().Perm())
+	}
+	return nil
+}
+
+// Windows ACL verification seams. On Unix these default to no-ops from
+// socketauth; Unix tests can replace them to simulate Windows ACL failures.
+var (
+	verifyWindowsPrivateFile = socketauth.VerifyPrivateFile
+	verifyWindowsPrivateDir  = socketauth.VerifyPrivateDir
+)
+
+func preflightWindowsPrivateFile(platform, path, label string) error {
+	if platform != "windows" {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", label, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%s %s is not a regular file", label, path)
+	}
+	if err := verifyWindowsPrivateFile(path); err != nil {
+		return fmt.Errorf("%s %s has insecure Windows ACL: %w", label, path, err)
+	}
+	return nil
+}
+
+func preflightWindowsPrivateDir(platform, path, label string) error {
+	if platform != "windows" {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", label, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s %s is not a directory", label, path)
+	}
+	if err := verifyWindowsPrivateDir(path); err != nil {
+		return fmt.Errorf("%s %s has insecure Windows ACL: %w", label, path, err)
 	}
 	return nil
 }
@@ -1351,6 +1558,9 @@ func preflightMigrationTargets(opts MigrateOptions, cfg ObserverServiceConfig, p
 		if err := preflightDirectory(tokenDir, "shim token directory", true); err != nil {
 			return err
 		}
+		if err := preflightWindowsPrivateDir(cfg.Platform, tokenDir, "shim token directory"); err != nil {
+			return err
+		}
 	} else {
 		if info, err := os.Lstat(tokenDir); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
@@ -1359,11 +1569,16 @@ func preflightMigrationTargets(opts MigrateOptions, cfg ObserverServiceConfig, p
 			if !info.IsDir() {
 				return fmt.Errorf("shim token directory %s is not a directory", tokenDir)
 			}
-			if err := checkOwnerUID(tokenDir, info); err != nil {
-				return fmt.Errorf("shim token directory: %w", err)
+			if err := preflightWindowsPrivateDir(cfg.Platform, tokenDir, "shim token directory"); err != nil {
+				return err
 			}
-			if info.Mode().Perm() != 0o700 {
-				return fmt.Errorf("shim token directory %s has mode %04o, want 0700", tokenDir, info.Mode().Perm())
+			if platformModeChecksEnabled() {
+				if err := checkOwnerUID(tokenDir, info); err != nil {
+					return fmt.Errorf("shim token directory: %w", err)
+				}
+				if info.Mode().Perm() != 0o700 {
+					return fmt.Errorf("shim token directory %s has mode %04o, want 0700", tokenDir, info.Mode().Perm())
+				}
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
 			if err := preflightDirectory(tokenDir, "shim token directory", false); err != nil {
@@ -1373,7 +1588,7 @@ func preflightMigrationTargets(opts MigrateOptions, cfg ObserverServiceConfig, p
 			return fmt.Errorf("shim token directory %s: %w", tokenDir, err)
 		}
 	}
-	writeService := !(cfg.Platform == "linux" && cfg.Scope == ObserverServiceScopeSystem)
+	writeService := !((cfg.Platform == "linux" || cfg.Platform == "windows") && cfg.Scope == ObserverServiceScopeSystem)
 	if writeService {
 		if err := preflightDirectory(filepath.Dir(servicePath), "service directory", false); err != nil {
 			return err
@@ -1393,7 +1608,13 @@ func preflightMigrationTargets(opts MigrateOptions, cfg ObserverServiceConfig, p
 	if err := preflightExistingFile(pluginConfigPath, "plugin configuration"); err != nil {
 		return err
 	}
+	if err := preflightWindowsPrivateFile(cfg.Platform, pluginConfigPath, "plugin configuration"); err != nil {
+		return err
+	}
 	if err := preflightExistingFile(opts.ShimTokenFile, "shim token file"); err != nil {
+		return err
+	}
+	if err := preflightWindowsPrivateFile(cfg.Platform, opts.ShimTokenFile, "shim token file"); err != nil {
 		return err
 	}
 	if writeService {
@@ -1415,7 +1636,7 @@ func writeOrRefreshPluginConfig(dir, path string, data []byte) (bool, error) {
 			return false, rerr
 		}
 		if string(existing) == string(data) {
-			if info.Mode().Perm() != 0o600 {
+			if platformModeChecksEnabled() && info.Mode().Perm() != 0o600 {
 				if cerr := os.Chmod(path, 0o600); cerr != nil {
 					return false, cerr
 				}
@@ -1454,12 +1675,17 @@ type DoctorOptions struct {
 	AgentID          string
 	StateDir         string
 	RuntimeDir       string
+	Platform         string
 	Supervisor       SupervisorReader
 	IdentityReader   IdentityReader
 	EndpointSnapshot func() (map[string]any, error)
+	TaskExists       func(taskName string) (bool, error)
 }
 
 func checkEventSocket(rec ObserverRecord) error {
+	if rec.Transport == "tcp" {
+		return checkTCPEventSocket(rec)
+	}
 	if err := verifyAttachSocket(rec.Address); err != nil {
 		return err
 	}
@@ -1471,11 +1697,33 @@ func checkEventSocket(rec ObserverRecord) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("socket directory %s is not a real directory", dir)
 	}
-	if err := checkOwnerUID(dir, info); err != nil {
+	return checkPrivateDir(dir, info)
+}
+
+func checkTCPEventSocket(rec ObserverRecord) error {
+	if err := validateAttachTCPAddress(rec.Address); err != nil {
 		return err
 	}
-	if info.Mode().Perm() != 0o700 {
-		return fmt.Errorf("socket directory %s has mode %04o, want 0700", dir, info.Mode().Perm())
+	if rec.TokenFile == nil || strings.TrimSpace(*rec.TokenFile) == "" {
+		return errors.New("discovery record is missing token_file")
+	}
+	tokenPath := *rec.TokenFile
+	info, err := os.Lstat(tokenPath)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("event token file %s is not a regular file", tokenPath)
+	}
+	if err := checkPrivateFile(tokenPath, info); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return err
+	}
+	if !validShimToken(strings.TrimSpace(string(data))) {
+		return fmt.Errorf("event token file %s does not contain a 64-hex token", tokenPath)
 	}
 	return nil
 }
@@ -1498,6 +1746,14 @@ func doctorEndpointSnapshot(agentID, runtimeDir string) (map[string]any, error) 
 }
 
 func validateDoctorEndpointSnapshot(snap map[string]any) error {
+	return validateDoctorEndpointSnapshotForPlatform(snap, runtime.GOOS, "peer_cred")
+}
+
+func validateDoctorEndpointSnapshotForPlatform(snap map[string]any, platform string, sourceOverride ...string) error {
+	configuredSource := "peer_cred"
+	if len(sourceOverride) > 0 && sourceOverride[0] != "" {
+		configuredSource = sourceOverride[0]
+	}
 	if snap == nil {
 		return errors.New("endpoint snapshot unavailable")
 	}
@@ -1514,8 +1770,24 @@ func validateDoctorEndpointSnapshot(snap map[string]any) error {
 		return errors.New("endpoint snapshot is missing identity_source")
 	}
 	src, ok := v.(string)
-	if !ok || src != "peer_cred" {
-		return fmt.Errorf("endpoint identity_source is %q, want %q", src, "peer_cred")
+	if configuredSource == "token" && platform != "windows" {
+		return fmt.Errorf("configured identity source %q is not valid on %s", configuredSource, platform)
+	}
+	if !ok || src != configuredSource {
+		return fmt.Errorf("endpoint identity_source is %q, want configured %q", src, configuredSource)
+	}
+	if src == "token" {
+		v, ok = snap["identity_corroborated"]
+		if !ok {
+			return errors.New("endpoint snapshot is missing identity_corroborated for token identity")
+		}
+		corroborated, ok := v.(bool)
+		if !ok {
+			return errors.New("endpoint identity_corroborated is not a boolean")
+		}
+		if !corroborated {
+			return errors.New("endpoint reports uncorroborated token identity")
+		}
 	}
 	v, ok = snap["observer_connected"]
 	if !ok {
@@ -1552,10 +1824,7 @@ func readDoctorBoundIdentity(path string) (*PersistedIdentity, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%s is accessible by group or others", path)
-	}
-	if err := checkOwnerUID(path, info); err != nil {
+	if err := checkPrivateFile(path, info); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(path)
@@ -1584,6 +1853,10 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 	if err := validateAttachAgentID(strings.TrimSpace(opts.AgentID)); err != nil {
 		add("arguments", false, err.Error())
 		return report
+	}
+	platform := opts.Platform
+	if platform == "" {
+		platform = runtime.GOOS
 	}
 	stateDir := opts.StateDir
 	if stateDir == "" {
@@ -1653,11 +1926,23 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 
 	// 5. Corroboration when required (mode from observer.conf.json).
 	conf, confErr := ReadObserverConf(attachConfPath(stateDir, opts.AgentID))
-	mode := DefaultCorroborateMode
+	mode := defaultCorroborateModeForPlatform(platform)
 	harnessRef := ""
+	harnessImage := ""
+	serviceName := "agentstatus"
+	identitySource := ""
 	if confErr == nil {
 		mode = conf.Corroborate
 		harnessRef = conf.HarnessRef
+		harnessImage = conf.HarnessImage
+		identitySource = conf.IdentitySource
+		if strings.TrimSpace(conf.ServiceName) != "" {
+			serviceName = conf.ServiceName
+		}
+	}
+	if identitySource == "token" {
+		// Token identity source always requires supervisor corroboration.
+		mode = CorroborateRequired
 	}
 	if mode == CorroborateOff {
 		add("corroboration", true, "skipped (corroborate off)")
@@ -1672,7 +1957,11 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 	} else {
 		reader := opts.Supervisor
 		if reader == nil {
-			reader = DefaultSupervisorReader(conf.SupervisorScope)
+			if platform == "windows" {
+				reader = &WindowsSupervisorReader{ImageGlob: harnessImage}
+			} else {
+				reader = DefaultSupervisorReader(conf.SupervisorScope)
+			}
 		}
 		ok, err := reader.Corroborate(bound.PID, harnessRef)
 		if err != nil {
@@ -1697,10 +1986,36 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 		add("endpoint_snapshot", false, "endpoint snapshot unreadable: "+snapErr.Error())
 	} else if snap == nil {
 		add("endpoint_snapshot", false, "endpoint snapshot unavailable")
-	} else if err := validateDoctorEndpointSnapshot(snap); err != nil {
-		add("endpoint_snapshot", false, err.Error())
 	} else {
-		add("endpoint_snapshot", true, "")
+		configuredSource := "peer_cred"
+		if confErr == nil && strings.TrimSpace(identitySource) != "" {
+			configuredSource = strings.ToLower(strings.TrimSpace(identitySource))
+		}
+		if err := validateDoctorEndpointSnapshotForPlatform(snap, platform, configuredSource); err != nil {
+			add("endpoint_snapshot", false, err.Error())
+		} else {
+			add("endpoint_snapshot", true, "")
+		}
+	}
+
+	// 7. On Windows the observer is a Task Scheduler task; verify that the
+	// task is registered.
+	if platform == "windows" || opts.TaskExists != nil {
+		task := `\` + serviceName + `\observer-` + opts.AgentID
+		check := opts.TaskExists
+		if check == nil {
+			check = func(name string) (bool, error) {
+				return windowsTaskExists(nil, name)
+			}
+		}
+		exists, err := check(task)
+		if err != nil {
+			add("scheduled_task", false, fmt.Sprintf("scheduled task %s probe failed: %v", task, err))
+		} else if !exists {
+			add("scheduled_task", false, fmt.Sprintf("scheduled task %s is not registered", task))
+		} else {
+			add("scheduled_task", true, "")
+		}
 	}
 	return report
 }

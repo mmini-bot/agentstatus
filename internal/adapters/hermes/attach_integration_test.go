@@ -133,7 +133,7 @@ func TestAttachObserverEndToEndShimProtocol(t *testing.T) {
 	}
 	defer os.RemoveAll(runtimeDir)
 	tokenPath := filepath.Join(t.TempDir(), "shim-token")
-	if err := os.WriteFile(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -361,7 +361,7 @@ func TestRunAttachLockHeldExitsZero(t *testing.T) {
 	}
 	defer lock.Close()
 	tokenPath := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -404,7 +404,7 @@ func TestAttachObserverConflictExitAndNewIdentity(t *testing.T) {
 	}
 	defer os.RemoveAll(runtimeDir)
 	tokenPath := filepath.Join(t.TempDir(), "shim-token")
-	if err := os.WriteFile(tokenPath, []byte(testShimTokenB+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(tokenPath, []byte(testShimTokenB+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

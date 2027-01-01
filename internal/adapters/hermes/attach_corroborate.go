@@ -63,11 +63,28 @@ func DefaultSupervisorReader(scope string) SupervisorReader {
 		return &SystemdSupervisorReader{Scope: scope}
 	case "darwin":
 		return &LaunchdSupervisorReader{}
+	case "windows":
+		return &WindowsSupervisorReader{}
 	default:
 		return SupervisorReaderFunc(func(int, string) (bool, error) {
 			return false, fmt.Errorf("supervisor corroboration is not supported on %s", runtime.GOOS)
 		})
 	}
+}
+
+// defaultCorroborateModeForPlatform returns the default corroboration mode:
+// required on Unix and preferred on Windows (design Q5).
+func defaultCorroborateModeForPlatform(platform string) string {
+	if platform == "windows" {
+		return CorroboratePreferred
+	}
+	return CorroborateRequired
+}
+
+// DefaultCorroborateModeForPlatform returns the default corroboration mode for
+// the named platform (required on Unix, preferred on Windows).
+func DefaultCorroborateModeForPlatform(platform string) string {
+	return defaultCorroborateModeForPlatform(platform)
 }
 
 func defaultCommandOutput(name string, args ...string) ([]byte, error) {

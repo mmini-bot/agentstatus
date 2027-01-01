@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 type testSink struct {
@@ -98,12 +100,18 @@ func TestAdapterProtocolHelloFirstUndeclaredAndLengthLimits(t *testing.T) {
 	sink := newTestSink()
 	_, sock := startTestServer(t, sink)
 
-	info, err := os.Stat(sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("socket mode = %o, want 600", info.Mode().Perm())
+	if runtime.GOOS == "windows" {
+		if err := socketauth.VerifyPrivateFile(sock); err != nil {
+			t.Errorf("socket ACL: %v", err)
+		}
+	} else {
+		info, err := os.Stat(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("socket mode = %o, want 600", info.Mode().Perm())
+		}
 	}
 
 	conn, err := net.Dial("unix", sock)

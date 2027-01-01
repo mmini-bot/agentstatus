@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 func runHermesCLI(t *testing.T, args ...string) (int, string, string) {
@@ -251,9 +253,15 @@ func TestMigrateCLIPlanWritesNothingAndRunsIdempotently(t *testing.T) {
 		t.Fatalf("migrate missing instruction: %s", out)
 	}
 	cfgPath := filepath.Join(pluginDir, "observer-shim.json")
-	info, err := os.Lstat(cfgPath)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("observer-shim.json stat=(%v,%v)", info, err)
+	if runtime.GOOS == "windows" {
+		if err := socketauth.VerifyPrivateFile(cfgPath); err != nil {
+			t.Fatalf("observer-shim.json lacks owner-only ACL: %v", err)
+		}
+	} else {
+		info, err := os.Lstat(cfgPath)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("observer-shim.json stat=(%v,%v)", info, err)
+		}
 	}
 	code, _, errOut = runHermesCLI(t, baseArgs...)
 	if code != 0 {

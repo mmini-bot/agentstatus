@@ -28,6 +28,32 @@ func checkOwnerUID(path string, info os.FileInfo) error {
 	return nil
 }
 
+func checkPrivateFile(path string, info os.FileInfo) error {
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%s is accessible by group or others", path)
+	}
+	return checkOwnerUID(path, info)
+}
+
+func checkPrivateDir(path string, info os.FileInfo) error {
+	if info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("directory %s has mode %04o, want 0700", path, info.Mode().Perm())
+	}
+	return checkOwnerUID(path, info)
+}
+
+func platformModeChecksEnabled() bool { return true }
+
+func defaultAttachTransport() string { return "unix" }
+
+func currentWindowsUserPrincipal() (string, error) {
+	return "", errors.New("Windows user SID is unavailable on this platform")
+}
+
+func resolveTCPPeerPID(conn net.Conn) (int, error) {
+	return 0, errors.New("TCP peer identity lookup is not supported on this platform")
+}
+
 func ensurePrivateDir(path string) error {
 	if path == "" {
 		return errors.New("empty directory path")

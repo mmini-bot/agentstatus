@@ -783,12 +783,91 @@ agentstatus adapter-check --strict --duration 10s -- \
     --adapter-socket "$SOCK" -- hermes
 ```
 
-### 10.7 Attach-mode observer operations (Unix)
+### 10.7 Attach-mode observer operations
 
 Attach mode runs the sidecar as its own sibling service next to the harness
 service. The operator commands below never edit the harness source, launcher,
 or service definition; they install only our own service definition and the
-plugin configuration file beside the installed shim. Windows is a later slice.
+plugin configuration file beside the installed shim. Unix uses a private Unix
+domain socket or loopback TCP on Windows, as described below.
+
+**Windows attach listener and shim transport.** On Windows the listener binds
+`127.0.0.1:0` and publishes a discovery record with
+`"transport":"tcp"`, `"address":"127.0.0.1:<port>"`, and `"token_file"` pointing
+at the per-run 256-bit `event.token` in
+`%LOCALAPPDATA%\agentstatus\agents\<agent-id>\event.token`. The token file is
+created atomically with the protected owner-only DACL helper and verified
+before the listener is published; the discovery record and observer state are
+written atomically with owner-only protection as well. The observer takes its
+single-instance lock with `LockFileEx` on `observer.lock`.
+
+The Windows shim reads the discovery record, re-reads it on every reconnect,
+and connects with `socket.create_connection`. It presents the transport token
+from `token_file` as the first newline-terminated line (the same convention as
+the Windows adapter socket and the parent-mode events TCP transport), then a
+`shim_pid` preliminary PID line, and then the normal `shim_hello` carrying
+`shim_token` (and the optional `transport_token` copy). The observer verifies
+the transport token in constant time, captures T0 immediately after the
+preliminary PID line and before reading any `shim_hello` bytes, validates
+`shim_hello` and `shim_token` identically to Unix, and confirms T1 afterward.
+Discovery records must carry a numeric IPv4 loopback address; Unix shims
+accept only `unix` records and Windows shims accept only `tcp` records. The
+Windows attach shim never uses `AF_UNIX`; the existing parent-mode
+`AGENTSTATUS_HERMES_EVENTS` path is unchanged.
+
+Peer identity on Windows resolves the connecting process with
+`GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` by matching the accepted
+connection's client and server endpoints to the owning PID, requires that PID
+to equal the PID claimed in `shim_hello`, and verifies the process belongs to
+the current user SID. If the lookup is unavailable or ambiguous the connection
+fails closed. `--identity-source token` explicitly skips the TCP owner lookup;
+the resulting binding is reported to the endpoint with
+`identity_source:"token"` and always requires supervisor corroboration (even if
+`--corroborate preferred` or `off` was requested). Windows corroboration uses
+`--harness-image` (a case-insensitive path glob matched against the process
+image from `QueryFullProcessImageNameW`) and defaults to `--corroborate
+preferred`. Start tokens use the existing `GetProcessTimes` creation FILETIME
+read twice (`T0 == T1`) around the shim handshake; dead or exited processes are
+rejected, and a handle-based `WaitForSingleObject` watcher observes exit
+promptly with the 1 s poll loop as fallback.
+
+**Windows scheduled task.** `install-observer` renders Task Scheduler XML for
+task `\<service-name>\observer-<agent-id>` at
+`%LOCALAPPDATA%\agentstatus\agents\<agent-id>\observer-task.xml` (or under an
+explicit `--state-dir`) and registers it with
+`schtasks /Create /TN <task> /XML <path>` (`/F` only with `--force`), then runs
+`schtasks /Run /TN <task>` when starting. The XML runs the current user's
+GUI-subsystem `agentstatus.exe` directly with no wrapper script, uses a logon
+trigger with a one-minute repetition, `MultipleInstancesPolicy=IgnoreNew`,
+`RestartOnFailure` (interval one minute, count 999),
+`ExecutionTimeLimit=PT0S`, and keeps battery-start/stop restrictions off.
+The task principal and logon trigger user come from the current process token
+SID (failing closed if unavailable); the logon trigger emits base trigger
+elements (`Enabled`, `Repetition`) before its extension `UserId`, and task
+path collision checks are canonical and case-insensitive. A `--harness-ref`
+on Windows may be a Task Scheduler path.
+`--plan` prints the XML path, XML content, and commands without writing or
+running anything. Windows system scope (`--scope system` or `--system`) writes
+nothing and only prints the XML and the exact `schtasks` commands. A
+`schtasks` failure aborts installation with the task name and command error.
+
+Windows path defaults: plugin configuration (`observer-shim.json`) is written
+beside the installed shim, discovered from `$HERMES_HOME\plugins\agentstatus`,
+`%LOCALAPPDATA%\hermes\plugins\agentstatus`,
+`%LOCALAPPDATA%\Programs\hermes\plugins\agentstatus`, and the user profile
+Hermes plugin directories; the default observer binary path is
+`%LOCALAPPDATA%\Programs\agentstatus\agentstatus.exe`, the default state root
+is `%LOCALAPPDATA%\agentstatus`, and the default runtime directory is
+`%LOCALAPPDATA%\agentstatus\runtime`. `doctor` verifies the Windows TCP
+discovery record and owner-only event token file, the lock, bound identity and
+corroboration (token source always requires corroboration), the endpoint
+snapshot (`identity_source` may be `peer_cred` or `token` on Windows, must
+match the configured source, and token requires `identity_corroborated:true`),
+and that the observer scheduled task exists via `schtasks /Query /TN <task>`.
+Migration verifies owner-only Windows DACLs on existing token-bearing targets
+before any write and rejects insecure existing targets without modifying any
+target. The shim's
+single-discovery-record fallback still does not read `observer-shim.json`.
 
 **Supervisor corroboration defaults.** `attach`, `install-observer`, and
 `migrate` default to `--corroborate required` on Unix. `--harness-ref NAME`
@@ -897,8 +976,8 @@ operator instruction to restore the harness's canonical definition through the
 harness's own installer or normal restart path, then runs `doctor`, which must
 report full observation with an external supervisor.
 
-**Caveats.** `install-observer`, `doctor`, and `migrate` are Unix-only in
-this slice. The shim's single-discovery-record fallback does not read
+**Caveats.** Unix uses the event socket path described above; Windows uses
+loopback TCP plus the per-run token. The shim's single-discovery-record fallback does not read
 `observer-shim.json`: it stays idle unless `AGENTSTATUS_HERMES_SHIM_TOKEN` is
 set to the 64-hex per-install shim token, so the plugin configuration file
 (or that environment variable) is required when no agent id is configured.

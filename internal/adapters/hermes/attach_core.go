@@ -16,6 +16,13 @@ type IdentityReader interface {
 	Alive(pid int) bool
 }
 
+// ExitWatcher is an optional capability of an IdentityReader that can block
+// on a process handle (Windows WaitForSingleObject) and report an observed
+// exit immediately. Readers without it are checked by the 1 s poll loop.
+type ExitWatcher interface {
+	WaitExit(pid int, startToken string, stop <-chan struct{}) bool
+}
+
 // OSIdentityReader uses the existing sidecar process identity functions.
 type OSIdentityReader struct{}
 

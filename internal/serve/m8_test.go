@@ -188,13 +188,7 @@ func TestM8ServeExternalSnapshotAndObserverControl(t *testing.T) {
 		}
 	}
 
-	info, err := os.Stat(layout.ObserverSocket)
-	if err != nil {
-		t.Fatalf("observer control socket missing: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("observer control socket mode = %o, want 600", info.Mode().Perm())
-	}
+	assertPrivateFile(t, layout.ObserverSocket)
 	ctrl, err := net.Dial("unix", layout.ObserverSocket)
 	if err != nil {
 		t.Fatalf("dial observer control socket: %v", err)

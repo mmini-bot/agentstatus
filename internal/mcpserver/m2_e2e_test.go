@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/mmini-bot/agentstatus/internal/adapter"
 	"github.com/mmini-bot/agentstatus/internal/endpoint"
 	"github.com/mmini-bot/agentstatus/internal/policy"
+	"github.com/mmini-bot/agentstatus/internal/socketauth"
 )
 
 func TestE2EServeAdapterProtocolLevel3AndStdioAttach(t *testing.T) {
@@ -47,7 +49,11 @@ func TestE2EServeAdapterProtocolLevel3AndStdioAttach(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if st, err := os.Stat(adapterPath); err == nil {
-			if st.Mode().Perm() != 0o600 {
+			if runtime.GOOS == "windows" {
+				if err := socketauth.VerifyPrivateFile(adapterPath); err != nil {
+					t.Errorf("adapter socket ACL: %v", err)
+				}
+			} else if st.Mode().Perm() != 0o600 {
 				t.Errorf("adapter socket mode = %o, want 600", st.Mode().Perm())
 			}
 			break

@@ -122,7 +122,7 @@ These flags are also written to `observer.conf.json` next to the discovery recor
 - User units need `loginctl enable-linger` when the harness service also runs without a login. The installer checks whether the harness unit is a user unit and lingering is off, and warns.
 
 **Windows (scheduled task)**
-- Task `\<svc>\observer-<agent-id>`. Triggers: at logon of the same user, plus a repeating trigger every 5 minutes.
+- Task `\<svc>\observer-<agent-id>`. Triggers: at logon of the same user, plus a one-minute repetition trigger.
 - Settings: `MultipleInstancesPolicy=IgnoreNew`, `RestartOnFailure` (interval 1 min, count 999), `ExecutionTimeLimit=PT0S`, `DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`.
 - Action: `sidecar.exe attach ...`, with `sidecar.exe` built with `-ldflags -H=windowsgui` so no console window appears. There is no wrapper script.
 - The repeating trigger, combined with IgnoreNew and the in-process lock, is the safety net for "the task died and the restart count ran out".
@@ -280,7 +280,7 @@ All are optional. An absent member means today's behaviour.
 
 `hello`:
 - `supervision`: `"parent"` | `"external"` (absent = `"parent"`)
-- `identity_source`: `"spawn"` | `"peer_cred"` | `"supervisor"`
+- `identity_source`: `"spawn"` | `"peer_cred"` | `"supervisor"` | `"token"` (`"token"` is the Windows token-source fallback, always corroborated)
 - `identity_corroborated`: bool
 - `observer_pid`, `observer_start_token`: the adapter's own identity
 - `observer_instance`: 128-bit hex, random per observer start
@@ -492,7 +492,7 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 | Q1 | Does the current endpoint decoder tolerate unknown members (no `DisallowUnknownFields`)? | **Resolved: no.** The pre-M8 decoder rejects unknown hello/heartbeat/runtime members (verified against an unmodified copy of the previous decoder). Attach mode requires an upgraded endpoint; endpoint decoder tolerance ships in the next slice. Parent mode output is byte-identical and does not use the new members |
 | Q2 | Should attach mode require elastic mode on the endpoint, or should the endpoint enable elastic automatically for `supervision:"external"`? | Enable automatically for external supervision only. Parent mode is unchanged |
 | Q3 | Where is the plugin installed so that harness upgrades do not wipe it (user plugin dir vs harness venv)? | User-level plugin dir if the SDK supports one. Otherwise accept `shim_missing` plus a `sidecar doctor` reinstall hint |
-| Q4 | On Windows, loopback TCP + token, or a named pipe with an owner-only DACL and `GetNamedPipeClientProcessId`? | TCP + token now (Python stdlib friendly, small Go code). Named pipe as a later hardening item |
+| Q4 | On Windows, loopback TCP + token, or a named pipe with an owner-only DACL and `GetNamedPipeClientProcessId`? | **Resolved in slice 4a: loopback TCP + token now** (Python stdlib friendly, small Go code; see 6.2). Named pipe as a later hardening item |
 | Q5 | Corroboration default on Windows (`preferred` vs `required` by image path)? | `preferred` with `identity_corroborated:false` surfaced in the snapshot. `required` available as an opt-in |
 | Q6 | Length of the observer-down grace on the endpoint | 300 s, with re-verification of H every 5 s |
 | Q7 | What happens if a second observer for the same agent id runs on another user account? | Out of scope: different uid means a different endpoint socket. Document it |
@@ -532,6 +532,73 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
   `shim_token`. `migrate` also ensures the owner-only shim token file (default
   `<state>/agents/<agent-id>/shim-token`) and never starts the observer unless
   `--start-observer` is passed.
+
+### 6.2 Defaults resolved in slice 4a (Windows attach support)
+
+- **Q4 transport choice:** Windows attach uses loopback TCP on `127.0.0.1:0`
+  (not named pipes). The discovery record carries
+  `"transport":"tcp"`, `"address":"127.0.0.1:<port>"`, and a non-null
+  `"token_file"` pointing at `%LOCALAPPDATA%\<svc>\agents\<agent-id>\event.token`.
+  The per-run 256-bit token is rotated at every observer start and written with
+  the existing protected owner-only DACL helper; the record, state file, and
+  configuration are written atomically with owner-only protection. The
+  single-instance observer lock uses `LockFileEx`.
+- **Shim wire format:** The Windows shim re-reads the record on every reconnect,
+  connects with `socket.create_connection`, sends the transport token from
+  `token_file` as the first newline-terminated line (matching the Windows
+  adapter socket convention), then sends a `shim_pid` preliminary line, and
+  then sends `shim_hello` with `shim_token` plus the optional
+  `transport_token` member. The observer captures T0 immediately after the
+  preliminary PID line and before any `shim_hello` bytes, and reads T1 after
+  validating `shim_hello`, so both identity reads bracket the hello in both
+  identity modes. The discovery record address must be a numeric IPv4 loopback
+  address (`127.0.0.1:<port>`); other forms fail closed, matching the
+  IPv4-only listener. `shim_hello` and `shim_token` validation is unchanged
+  from Unix. Parent-mode `AGENTSTATUS_HERMES_EVENTS`
+  behavior, including its `tcp://` token path, is unchanged, and the attach
+  shim never uses `AF_UNIX`.
+- **Windows peer identity and fallback:** The observer resolves the accepted
+  loopback connection's owning PID with
+  `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)`, matching the client and
+  server endpoints, requires same-user SID ownership, and requires the owning
+  PID to equal the `shim_hello` PID. Missing, unavailable, malformed, or
+  ambiguous lookup results fail closed. `--identity-source token` explicitly
+  skips the owner-table lookup; that binding is reported as
+  `identity_source:"token"` (added additively to the endpoint enum) and always
+  requires supervisor corroboration regardless of `--corroborate` mode.
+- **Windows identity verification and exit:** `GetProcessTimes` creation tokens
+  are read twice, `T0 == T1`, bracketing the shim handshake; dead or exited
+  processes are rejected. Exit detection uses `OpenProcess` plus a
+  `WaitForSingleObject` handle watcher where available, with the 1 s poll loop
+  as fallback. Windows corroboration uses `QueryFullProcessImageNameW` matched
+  against the case-insensitive `--harness-image` glob; `--corroborate`
+  defaults to `preferred` on Windows (Q5).
+- **Windows service definition:** `install-observer` renders Task Scheduler XML
+  for `\<service-name>\observer-<agent-id>` and registers it with
+  `schtasks /Create /TN ... /XML ...` (`/F` on `--force`), then runs
+  `schtasks /Run /TN ...` when starting. The XML targets the current user's
+  GUI-subsystem `agentstatus.exe` directly with no wrapper, uses a logon
+  trigger with a one-minute repetition, `MultipleInstancesPolicy=IgnoreNew`,
+  `RestartOnFailure` (interval 1 minute, count 999), `ExecutionTimeLimit=PT0S`,
+  and allows battery start/stop. `--plan` writes nothing; Windows `--scope
+  system` writes nothing and only prints the XML and `schtasks` commands.
+  `schtasks` failures are surfaced with the task name and command error.
+- **Windows paths, doctor, and migrate:** The plugin config lives beside the
+  installed shim; Windows discovery checks `$HERMES_HOME\plugins\agentstatus`,
+  `%LOCALAPPDATA%\hermes\plugins\agentstatus`,
+  `%LOCALAPPDATA%\Programs\hermes\plugins\agentstatus`, and the profile Hermes
+  plugin directories. The default observer binary path is
+  `%LOCALAPPDATA%\Programs\agentstatus\agentstatus.exe`, default state root
+  `%LOCALAPPDATA%\agentstatus`, and default runtime directory
+  `%LOCALAPPDATA%\agentstatus\runtime`. `doctor` checks the TCP record and
+  owner-only event token file, lock, bound identity, corroboration (token
+  source treated as required), endpoint snapshot (`identity_source` may be
+  `peer_cred` or `token` on Windows), and scheduled task existence via
+  `schtasks /Query /TN <task>`. Doctor requires `identity_corroborated:true`
+  for a token snapshot and rejects disagreement with the configured source.
+  Migration verifies owner-only Windows DACLs on existing token-bearing
+  targets (plugin configuration, shim token file, and token directory) before
+  any write and rejects insecure existing targets without touching others.
 
 ---
 

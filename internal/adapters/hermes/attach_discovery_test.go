@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,20 +27,8 @@ func TestDiscoveryRecordAtomicWriteAndPermissions(t *testing.T) {
 	if err := writeObserverRecord(path, rec); err != nil {
 		t.Fatalf("writeObserverRecord: %v", err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("record mode = %04o, want 0600", info.Mode().Perm())
-	}
-	dirInfo, err := os.Lstat(agentDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("record dir mode = %04o, want 0700", dirInfo.Mode().Perm())
-	}
+	assertPrivateFile(t, path)
+	assertPrivateDir(t, agentDir)
 	entries, err := os.ReadDir(agentDir)
 	if err != nil {
 		t.Fatal(err)
@@ -108,18 +97,14 @@ func TestDiscoveryRecordPermissionRejections(t *testing.T) {
 	}
 	t.Run("record-mode", func(t *testing.T) {
 		path, _ := makeRecord(t)
-		if err := os.Chmod(path, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		makeFileWorldReadable(t, path)
 		if _, err := ReadObserverRecord(path); err == nil {
 			t.Fatal("ReadObserverRecord accepted group/world-readable record")
 		}
 	})
 	t.Run("directory-mode", func(t *testing.T) {
 		path, dir := makeRecord(t)
-		if err := os.Chmod(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		makePathWorldReadable(t, dir, 0o755)
 		if _, err := ReadObserverRecord(path); err == nil {
 			t.Fatal("ReadObserverRecord accepted 0755 directory")
 		}
@@ -170,13 +155,7 @@ func TestObserverStateFileAtomicAndPermissions(t *testing.T) {
 	if len(st.ObserverID) != 32 || st.Generation != 0 {
 		t.Fatalf("initial state = %+v", st)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("state mode = %04o, want 0600", info.Mode().Perm())
-	}
+	assertPrivateFile(t, path)
 	again, err := initObserverState(path)
 	if err != nil {
 		t.Fatal(err)
@@ -184,9 +163,7 @@ func TestObserverStateFileAtomicAndPermissions(t *testing.T) {
 	if again.ObserverID != st.ObserverID {
 		t.Fatalf("observer_id changed across load: %q != %q", again.ObserverID, st.ObserverID)
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	makeFileWorldReadable(t, path)
 	if _, err := readObserverState(path); err == nil {
 		t.Fatal("readObserverState accepted group-readable state")
 	}
@@ -204,6 +181,11 @@ func TestEnsurePrivateDirRejectsSymlinkAndBadMode(t *testing.T) {
 	}
 	if err := ensurePrivateDir(link); err == nil {
 		t.Fatal("ensurePrivateDir accepted symlink")
+	}
+	if runtime.GOOS == "windows" {
+		// Windows ensurePrivateDir replaces the DACL of an existing directory
+		// rather than rejecting Unix mode bits.
+		return
 	}
 	if err := os.Chmod(realDir, 0o755); err != nil {
 		t.Fatal(err)

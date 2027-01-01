@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 
 	hermesadapter "github.com/mmini-bot/agentstatus/internal/adapters/hermes"
@@ -20,7 +21,9 @@ func hermesInstallObserverCLI(args []string, stdout, stderr io.Writer) int {
 	adapterSocket := fs.String("adapter-socket", "", "endpoint adapter Unix socket")
 	shimTokenFile := fs.String("shim-token-file", "", "owner-only file holding the per-install shim token")
 	harnessRef := fs.String("harness-ref", "", "systemd unit or launchd label of the harness")
-	corroborate := fs.String("corroborate", hermesadapter.DefaultCorroborateMode, "supervisor corroboration mode: required, preferred, or off")
+	harnessImage := fs.String("harness-image", "", "Windows expected harness executable path glob for corroboration")
+	identitySource := fs.String("identity-source", "", "Windows peer identity source: token (default: TCP owner table)")
+	corroborate := fs.String("corroborate", hermesadapter.DefaultCorroborateModeForPlatform(runtime.GOOS), "supervisor corroboration mode: required, preferred, or off")
 	plan := fs.Bool("plan", false, "print files and commands without writing or running anything")
 	force := fs.Bool("force", false, "overwrite an existing observer service definition")
 	scope := fs.String("scope", hermesadapter.ObserverServiceScopeUser, "Linux systemd scope: user or system")
@@ -91,17 +94,19 @@ Flags:
 		return 2
 	}
 	cfg := hermesadapter.ObserverServiceConfig{
-		AgentID:       *agentID,
-		ServiceName:   *serviceName,
-		RuntimeDir:    *runtimeDir,
-		AdapterSocket: *adapterSocket,
-		ShimTokenFile: *shimTokenFile,
-		HarnessRef:    *harnessRef,
-		Corroborate:   mode,
-		StateDir:      *stateDir,
-		Scope:         *scope,
-		ServiceUser:   *serviceUser,
-		Binary:        *binary,
+		AgentID:        *agentID,
+		ServiceName:    *serviceName,
+		RuntimeDir:     *runtimeDir,
+		AdapterSocket:  *adapterSocket,
+		ShimTokenFile:  *shimTokenFile,
+		HarnessRef:     *harnessRef,
+		HarnessImage:   *harnessImage,
+		IdentitySource: *identitySource,
+		Corroborate:    mode,
+		StateDir:       *stateDir,
+		Scope:          *scope,
+		ServiceUser:    *serviceUser,
+		Binary:         *binary,
 	}
 	res, err := hermesadapter.InstallObserverService(hermesadapter.InstallObserverOptions{
 		Config: cfg,
@@ -208,6 +213,8 @@ func hermesMigrateCLI(args []string, stdout, stderr io.Writer) int {
 	adapterSocket := fs.String("adapter-socket", "", "endpoint adapter Unix socket")
 	shimTokenFile := fs.String("shim-token-file", "", "owner-only shim token file (created if missing)")
 	harnessRef := fs.String("harness-ref", "", "harness systemd unit or launchd label")
+	harnessImage := fs.String("harness-image", "", "Windows expected harness executable path glob for corroboration")
+	identitySource := fs.String("identity-source", "", "Windows peer identity source: token (default: TCP owner table)")
 	serviceName := fs.String("service-name", "", "observer service name prefix (default agentstatus)")
 	corroborate := fs.String("corroborate", "", "corroboration mode (default required)")
 	scope := fs.String("scope", "", "Linux systemd scope: user or system (default user)")
@@ -273,6 +280,8 @@ Flags:
 		AdapterSocket:   *adapterSocket,
 		ShimTokenFile:   *shimTokenFile,
 		HarnessRef:      *harnessRef,
+		HarnessImage:    *harnessImage,
+		IdentitySource:  *identitySource,
 		ServiceName:     *serviceName,
 		Corroborate:     *corroborate,
 		Scope:           *scope,

@@ -422,8 +422,8 @@ func decodeHello(raw map[string]json.RawMessage) (Message, *Reply) {
 	}
 	if v, r := optString(raw, "identity_source", 16, "hello.identity_source"); r != nil {
 		return nil, r
-	} else if v != "" && v != "spawn" && v != "peer_cred" && v != "supervisor" {
-		return nil, &Reply{Rejected: []string{"hello.identity_source"}, Reason: "must be spawn, peer_cred or supervisor"}
+	} else if v != "" && v != "spawn" && v != "peer_cred" && v != "supervisor" && v != "token" {
+		return nil, &Reply{Rejected: []string{"hello.identity_source"}, Reason: "must be spawn, peer_cred, supervisor or token"}
 	} else {
 		h.IdentitySource = v
 	}
@@ -687,8 +687,8 @@ func decodeRuntime(raw map[string]json.RawMessage) (Message, *Reply) {
 	}
 	if v, r := optString(raw, "identity_source", 16, "runtime.identity_source"); r != nil {
 		return nil, r
-	} else if v != "" && v != "spawn" && v != "peer_cred" && v != "supervisor" {
-		return nil, &Reply{Rejected: []string{"runtime.identity_source"}, Reason: "must be spawn, peer_cred or supervisor"}
+	} else if v != "" && v != "spawn" && v != "peer_cred" && v != "supervisor" && v != "token" {
+		return nil, &Reply{Rejected: []string{"runtime.identity_source"}, Reason: "must be spawn, peer_cred, supervisor or token"}
 	} else {
 		rt.IdentitySource = v
 	}

@@ -193,6 +193,10 @@ func verifyTokenFile(path string) error {
 	return verifyOwnerOnlyDACL(path)
 }
 
+func verifyPrivateDir(dir string) error {
+	return verifyOwnerOnlyDACL(dir)
+}
+
 func securePrivateDir(dir string) error {
 	if err := restrictACL(dir, true); err != nil {
 		return err

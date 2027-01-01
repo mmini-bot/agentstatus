@@ -541,7 +541,7 @@ func TestObserverConfReadWriteAndRunAttachWritesIt(t *testing.T) {
 	}
 	defer os.RemoveAll(runtimeDir)
 	tokenPath := filepath.Join(t.TempDir(), "shim-token")
-	if err := os.WriteFile(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(tokenPath, []byte(testShimTokenA+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reader := newFakeReader()
@@ -573,13 +573,7 @@ func TestObserverConfReadWriteAndRunAttachWritesIt(t *testing.T) {
 		_, err := os.Lstat(confPath)
 		return err == nil
 	})
-	info, err := os.Lstat(confPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("observer.conf.json mode = %04o, want 0600", info.Mode().Perm())
-	}
+	assertPrivateFile(t, confPath)
 	conf, err := ReadObserverConf(confPath)
 	if err != nil {
 		t.Fatalf("ReadObserverConf: %v", err)

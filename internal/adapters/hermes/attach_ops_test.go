@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -201,9 +202,14 @@ func TestInstallObserverLinuxUserScopeIdempotentAndForce(t *testing.T) {
 	if string(data) != goldenUnit {
 		t.Fatalf("installed unit mismatch:\n%s", data)
 	}
-	info, _ := os.Stat(wantPath)
-	if info.Mode().Perm() != 0o644 {
-		t.Fatalf("unit mode = %04o, want 0644", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(wantPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("unit mode = %04o, want 0644", info.Mode().Perm())
+		}
 	}
 	if len(cmds) != 2 || cmds[0] != "systemctl --user daemon-reload" ||
 		cmds[1] != "systemctl --user enable --now agentstatus-observer@agent-build.service" {
@@ -303,9 +309,14 @@ func TestInstallObserverDarwinLaunchAgent(t *testing.T) {
 			t.Fatalf("plist missing %q:\n%s", want, data)
 		}
 	}
-	info, _ := os.Stat(wantPath)
-	if info.Mode().Perm() != 0o644 {
-		t.Fatalf("plist mode = %04o, want 0644", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(wantPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("plist mode = %04o, want 0644", info.Mode().Perm())
+		}
 	}
 	if len(cmds) != 1 || cmds[0] != "launchctl bootstrap gui/501 "+wantPath {
 		t.Fatalf("commands = %v", cmds)
@@ -417,13 +428,7 @@ func TestMigrateIdempotentFileModesAndPlanWritesNothing(t *testing.T) {
 		t.Fatalf("migrate output missing operator instruction:\n%s", out.String())
 	}
 	pluginConfigPath := filepath.Join(pluginDir, "observer-shim.json")
-	info, err := os.Lstat(pluginConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("observer-shim.json mode = %04o, want 0600", info.Mode().Perm())
-	}
+	assertPrivateFile(t, pluginConfigPath)
 	var cfg ShimPluginConfig
 	data, _ := os.ReadFile(pluginConfigPath)
 	if err := json.Unmarshal(data, &cfg); err != nil {
@@ -433,24 +438,20 @@ func TestMigrateIdempotentFileModesAndPlanWritesNothing(t *testing.T) {
 		t.Fatalf("plugin config = %+v", cfg)
 	}
 	tokenPath := filepath.Join(stateDir, "agents", "agent-mig", "shim-token")
-	tinfo, err := os.Lstat(tokenPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tinfo.Mode().Perm() != 0o600 {
-		t.Fatalf("token file mode = %04o, want 0600", tinfo.Mode().Perm())
-	}
+	assertPrivateFile(t, tokenPath)
 	tok, err := readShimTokenFile(tokenPath)
 	if err != nil || tok != cfg.ShimToken {
 		t.Fatalf("token file = (%q, %v), config token %q", tok, err, cfg.ShimToken)
 	}
 	unitPath := filepath.Join(home, ".config", "systemd", "user", "agentstatus-observer@agent-mig.service")
-	uinfo, err := os.Lstat(unitPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uinfo.Mode().Perm() != 0o644 {
-		t.Fatalf("unit mode = %04o, want 0644", uinfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		uinfo, err := os.Lstat(unitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if uinfo.Mode().Perm() != 0o644 {
+			t.Fatalf("unit mode = %04o, want 0644", uinfo.Mode().Perm())
+		}
 	}
 	unitData, _ := os.ReadFile(unitPath)
 	for _, want := range []string{
@@ -740,9 +741,7 @@ func TestDoctorChecks(t *testing.T) {
 	t.Run("record permissions fail", func(t *testing.T) {
 		stateDir, runtimeDir, _, release := setupDoctorFixture(t, agentID)
 		defer release()
-		if err := os.Chmod(attachRecordPath(stateDir, agentID), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		makeFileWorldReadable(t, attachRecordPath(stateDir, agentID))
 		report := RunDoctor(DoctorOptions{AgentID: agentID, StateDir: stateDir, RuntimeDir: runtimeDir})
 		if report.Pass || doctorCheck(report, "discovery_record").Pass {
 			t.Fatalf("doctor passed with loose record: %+v", report)
@@ -750,6 +749,9 @@ func TestDoctorChecks(t *testing.T) {
 	})
 
 	t.Run("socket permissions and directory mode fail", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix socket mode and directory permission checks")
+		}
 		stateDir, runtimeDir, _, release := setupDoctorFixture(t, agentID)
 		defer release()
 		socket := AttachEventSocketPath(runtimeDir, agentID)
@@ -997,7 +999,7 @@ func TestMigratePlanRedactsTokenAndOmitsStartCommands(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(tokenPath, []byte(knownToken+"\n"), 0o600); err != nil {
+	if err := writeFileAtomic(tokenPath, []byte(knownToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	makeOpts := func(plan, start bool) MigrateOptions {
@@ -1196,6 +1198,9 @@ func TestMigratePreflightRejectsInvalidAndConflictingConfigs(t *testing.T) {
 	})
 
 	t.Run("unwritable plugin directory fails without partial token or plugin writes", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix directory write-permission semantics")
+		}
 		opts, tokenPath, pluginPath, unitPath := newFixture(t)
 		if err := os.MkdirAll(opts.PluginDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -1346,6 +1351,9 @@ func TestDarwinMigratePreflightRejectsLaunchdLogDirTargets(t *testing.T) {
 	})
 
 	t.Run("unwritable launchd log directory fails without writes", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix directory write-permission semantics")
+		}
 		opts, logDir, pluginDir, pluginPath, plistPath := newFixture(t)
 		if err := os.MkdirAll(logDir, 0o755); err != nil {
 			t.Fatal(err)

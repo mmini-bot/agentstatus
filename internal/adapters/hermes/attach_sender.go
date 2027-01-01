@@ -40,8 +40,12 @@ func (s *Sidecar) buildAttachHello(snap attachSnapshot, full bool) adapter.Hello
 	return h
 }
 
+func attachSourceFull(source string) bool {
+	return source == "peer_cred" || source == "token"
+}
+
 func attachObservation(snap attachSnapshot) string {
-	if snap.Bound != nil && snap.ShimConnected && snap.Bound.Source == "peer_cred" {
+	if snap.Bound != nil && snap.ShimConnected && attachSourceFull(snap.Bound.Source) {
 		return "full"
 	}
 	return "liveness_only"
@@ -373,7 +377,7 @@ func (s *Sidecar) attachEndpointLoop() {
 				ss.closeAttachSessionCheckingExit(now)
 				continue
 			}
-			if !ss.conn.full && snap.Bound.Source == "peer_cred" && snap.ShimConnected {
+			if !ss.conn.full && attachSourceFull(snap.Bound.Source) && snap.ShimConnected {
 				// The endpoint session was negotiated while the shim was
 				// disconnected and therefore lacks progress. A same-H shim
 				// reconnect does not re-hello by itself, so refresh the session.
@@ -391,7 +395,7 @@ func (s *Sidecar) attachEndpointLoop() {
 				}
 				continue
 			}
-			full := snap.ShimConnected && snap.Bound.Source == "peer_cred"
+			full := snap.ShimConnected && attachSourceFull(snap.Bound.Source)
 			pinned := snap.Bound.Identity
 			hello := s.buildAttachHello(snap, full)
 			ec, reply, err := dialEndpoint(s.adapterSocket, &hello, s.cfg.DialTimeout)
