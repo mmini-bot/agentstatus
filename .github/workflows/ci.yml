@@ -37,6 +37,23 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Diag ACL
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP ("acltest-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $d | Out-Null
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          Write-Host "--- before"
+          icacls $d
+          icacls $d /inheritance:r /grant:r ("*" + $sid + ":(OI)(CI)F")
+          Write-Host "--- after"
+          icacls $d
+          Write-Host "--- get-acl"
+          (Get-Acl $d).Access | Format-Table IdentityReference,FileSystemRights,IsInherited,AccessControlType -AutoSize | Out-String | Write-Host
+          whoami
+          Write-Host "TEMP=$env:TEMP RUNNER_TEMP=$env:RUNNER_TEMP"
+          Get-Volume | Format-Table DriveLetter,FileSystem,FileSystemType -AutoSize | Out-String | Write-Host
+
       - name: Build
         run: CGO_ENABLED=0 go build ./...
 
