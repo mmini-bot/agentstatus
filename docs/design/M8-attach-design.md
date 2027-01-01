@@ -91,7 +91,7 @@ A also leaves B open for later. The shim transport is "line-delimited JSON over 
                                                endpoint (MCP)
 ```
 
-- **Observer**: the `sidecar` binary run as `sidecar attach`. One per agent id. Holds an exclusive lock, keeps a small owner-only state file (stable observer id, generation counter, last verified identity) and increments its in-memory `generation` on every identity change.
+- **Observer**: the `sidecar` binary run as `sidecar attach`. One per agent id. Holds an exclusive lock, keeps a small owner-only state file (stable observer id, generation counter, last verified identity including the persisted `started_at` already reported in hello) and increments its in-memory `generation` on every identity change.
 - **Shim**: the existing Python plugin, with discovery, a per-install shim token and a `shim_hello` line added.
 - **Endpoint**: unchanged in its existing modes. It gains one optional attach-aware behaviour (section 2.6.3) and an optional owner-only observer control socket (section 2.6.4) whose state never changes agent liveness.
 
@@ -207,6 +207,18 @@ Scanned immediately on observer start and every 2 s while unbound (only when `--
 
 **Binding rules**
 - Unbound + verified H -> bind and open an adapter session (hello with H).
+- Rebinding a persisted last identity with the same pid and start token after
+  an observer restart reuses its persisted `agent_started_at` bind time without
+  bumping `generation`, so a same-H hello during endpoint observer-down grace
+  is not rejected with `agent_started_at does not match monitored process`,
+  provided the persisted timestamp matches the value the endpoint already
+  fixed for that identity. For legacy state with no persisted `started_at`,
+  the observer omits `agent_started_at` (and `runtime.started_at`) and keeps
+  the persisted value unknown instead of writing the new bind time; the
+  endpoint keeps its already-fixed `runtime.started_at` (or uses its own
+  acceptance time when none was fixed). A malformed persisted `started_at`
+  fails closed and refuses the bind. A different identity persists and reports
+  its own bind time.
 - Bound to H, new shim connection with the same H -> attach the shim to the existing session. No new hello and no flap. This is the **shim reconnect** case.
 - Bound to H, a different verified H' arrives, and H still verifies live -> **conflict**: two harness instances. Keep H, reject H' (the shim gets `{"type":"shim_reject","reason":"conflict"}`), log it, and set `conflict:true` in the next heartbeat. The supervisor decides which instance is real. If the supervisor pid equals H', switch to H'. Every identity change (new bind, exit, source upgrade) increments the observer `generation`; a same-H reconnect keeps it unchanged.
 - Bound to H, and H fails verification (exit event, or the token changed, meaning **PID reuse**) -> H is dead. Send a final `runtime` with `exit_observed`, close the adapter session, and go back to unbound. A process that later sits on the same pid with a different token is a new identity. It is bound only after passing the full procedure.
@@ -614,8 +626,9 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 ### 8.1 Go (sidecar)
 - `attach` command, lock, runtime dir and discovery record.
 - Owner-only observer state file (stable observer id, generation counter, last
-  verified identity, atomic write); `generation` increments on every identity
-  change and never on a same-H reconnect.
+  verified identity with its persisted hello `started_at`, atomic write);
+  `generation` increments on every identity change and never on a same-H
+  reconnect.
 - Observer control socket (`observer_hello` / `observer_status` /
   `observer_bye`) whose status feeds the snapshot `observer` object.
 - Listener (unix/tcp) with peer-pid per platform.

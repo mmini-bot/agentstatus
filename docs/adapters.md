@@ -825,7 +825,21 @@ connection reports the same `liveness_only`/`shim_missing:true` combination
 immediately, without a 120 s delay. The endpoint passes those members through
 the snapshot unchanged; neither changes agent liveness. `liveness_only` is live
 but degraded, and `doctor` refuses it so an operator sees a missing or broken
-shim.
+shim. The observer state file persists the bound harness identity together
+with the `agent_started_at` value already sent to the endpoint. When a
+restarted observer rebinds the same PID and start token (from supervisor
+discovery or a shim reconnect), it reuses that persisted start time, so a
+same-H reattach during observer-down grace keeps a stable
+`hello.agent_started_at` and is accepted, provided the persisted timestamp
+matches the value the endpoint has already fixed for that identity. A legacy
+state file with no persisted `started_at` does not invent a new bind time: the
+observer omits `hello.agent_started_at` and `runtime.started_at`, keeps the
+persisted start time unknown for later restarts, and the endpoint retains its
+already-fixed `runtime.started_at` (or uses its own acceptance time when it has
+not fixed one). A malformed persisted timestamp fails closed and refuses the
+bind instead of being replaced. A different harness identity still binds with
+its own start time, and a changed `agent_started_at` for an already verified
+identity is still rejected in parent mode and for external supervision.
 
 **Operator commands.**
 

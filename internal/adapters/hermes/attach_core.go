@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mmini-bot/agentstatus/internal/adapter"
+	"github.com/mmini-bot/agentstatus/internal/endpoint"
 )
 
 // IdentityReader supplies harness process identity and liveness. Tests inject
@@ -45,6 +46,25 @@ func (i AttachIdentity) sameProcess(other AttachIdentity) bool {
 	return i.PID == other.PID && i.StartToken == other.StartToken
 }
 
+func persistedIdentityFor(id AttachIdentity) *PersistedIdentity {
+	return &PersistedIdentity{
+		PID:        id.PID,
+		StartToken: id.StartToken,
+		StartedAt:  endpoint.FormatTime(id.StartedAt),
+	}
+}
+
+func parsePersistedStartedAt(value string) (time.Time, error) {
+	if value == "" {
+		return time.Time{}, nil
+	}
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("malformed persisted started_at %q: %w", value, err)
+	}
+	return parsed, nil
+}
+
 type attachBinding struct {
 	Identity     AttachIdentity
 	Source       string
@@ -66,6 +86,7 @@ const (
 	bindConflict
 	bindReplaced
 	bindPersistFailed
+	bindInvalidState
 	bindSkipped
 )
 
@@ -242,14 +263,31 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			c.lastIdentity.StartToken == id.StartToken
 		if restored {
 			// The same surviving harness was persisted before an observer
-			// restart. Re-attach without bumping the generation.
+			// restart. Reuse the persisted start time so the endpoint sees a
+			// stable agent_started_at for the same identity, and re-attach
+			// without bumping the generation.
+			started, err := parsePersistedStartedAt(c.lastIdentity.StartedAt)
+			if err != nil {
+				c.log.Error("observer state has an invalid persisted started_at; refusing binding", "error", err)
+				return bindInvalidState, 0, false
+			}
+			if !started.IsZero() {
+				id.StartedAt = started
+			} else {
+				// Legacy state written before StartedAt was persisted has an
+				// unknown start time. Do not invent a new bind time: omit
+				// agent_started_at so an endpoint that already fixed a value
+				// keeps it, and leave the persisted value unknown for later
+				// restarts.
+				id.StartedAt = time.Time{}
+			}
 			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
 			c.conflict = false
 			outcome = bindNew
 			resetCounters = true
 		} else {
 			newGeneration := c.generation + 1
-			newLast := &PersistedIdentity{PID: id.PID, StartToken: id.StartToken}
+			newLast := persistedIdentityFor(id)
 			if err := c.persistState(newGeneration, newLast); err != nil {
 				c.log.Warn("observer state persist failed; refusing binding", "error", err)
 				return bindPersistFailed, 0, false
@@ -285,7 +323,7 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			return bindConflict, 0, false
 		} else {
 			newGeneration := c.generation + 2
-			newLast := &PersistedIdentity{PID: id.PID, StartToken: id.StartToken}
+			newLast := persistedIdentityFor(id)
 			if err := c.persistState(newGeneration, newLast); err != nil {
 				c.log.Warn("observer state persist failed; refusing replacement", "error", err)
 				return bindPersistFailed, 0, false
@@ -405,7 +443,11 @@ func (c *attachCore) pollExitAndReset(now time.Time, reset func(), onShimDisconn
 	}
 	newLast := c.lastIdentity
 	if newLast == nil || newLast.PID != cur.PID || newLast.StartToken != cur.StartToken {
-		newLast = &PersistedIdentity{PID: cur.PID, StartToken: cur.StartToken}
+		newLast = persistedIdentityFor(cur)
+	} else if !cur.StartedAt.IsZero() && newLast.StartedAt != endpoint.FormatTime(cur.StartedAt) {
+		updated := *newLast
+		updated.StartedAt = endpoint.FormatTime(cur.StartedAt)
+		newLast = &updated
 	}
 	newGeneration := c.generation + 1
 	if err := c.persistState(newGeneration, newLast); err != nil {

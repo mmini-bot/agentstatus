@@ -460,6 +460,37 @@ func TestM8ParentModeIgnoresAttachMembers(t *testing.T) {
 	}
 }
 
+func TestM8ParentModeChangedStartedAtStillRejected(t *testing.T) {
+	fixed := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+	store := endpoint.NewStore(endpoint.Config{AgentID: "m8-parent-started", AdapterTracking: true, Now: func() time.Time { return fixed }})
+	ing, procs := m8ProcMap(t, store)
+	procs[101] = "a1"
+	first := &Hello{
+		Adapter: "p", Signals: []string{SignalHeartbeat}, AgentPID: 101, AgentStart: "a1",
+		AgentStartedAt: fixed.Format(time.RFC3339),
+	}
+	if err := ing.OnAdapterHello(Peer{PID: 202, Generation: 1}, first, fixed); err != nil {
+		t.Fatalf("first parent hello: %v", err)
+	}
+	if got := store.ProcessStartedAt(); !got.Equal(fixed) {
+		t.Fatalf("process started_at = %v, want %v", got, fixed)
+	}
+	changed := *first
+	changed.AgentStartedAt = fixed.Add(time.Hour).Format(time.RFC3339)
+	err := ing.OnAdapterHello(Peer{PID: 202, Generation: 2}, &changed, fixed.Add(time.Minute))
+	var rej *RejectError
+	if !errors.As(err, &rej) || rej.Reason != "agent_started_at does not match monitored process" ||
+		len(rej.Rejected) != 1 || rej.Rejected[0] != "hello.agent_started_at" {
+		t.Fatalf("changed started_at rejection = %+v err=%v", rej, err)
+	}
+	if got := store.ProcessStartedAt(); !got.Equal(fixed) {
+		t.Fatalf("rejected hello changed process started_at to %v, want %v", got, fixed)
+	}
+	if store.ExternalSupervision() {
+		t.Fatal("parent hello activated external supervision")
+	}
+}
+
 func TestM8ExternalConfiguredPinsCannotBeBypassed(t *testing.T) {
 	fixed := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
 

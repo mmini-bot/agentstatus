@@ -9,6 +9,11 @@ changes require a new schema version (see `docs/schema-v1.md` and
 
 ## 1.1.0
 
+- Observer restarts keep hello.agent_started_at stable for the same harness
+  identity: the bound start time is persisted in the observer state file and
+  reused on same-H rebinds; legacy state without it stays unknown (the field
+  is omitted so the endpoint keeps its fixed value) and malformed persisted
+  timestamps fail closed.
 - Attach-mode design (docs/design/M8-attach-design.md): the adapter can observe
   an externally supervised harness as a sibling observer service instead of
   wrapping its service definition. Slice 1 (Unix core):

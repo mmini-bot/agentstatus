@@ -755,6 +755,10 @@ func (rt *attachRuntime) completeShimConnection(conn net.Conn, reader *bufio.Rea
 		rt.cfg.Logger.Error("shim binding rejected because observer state could not be persisted", "peer_pid", pid)
 		rt.reject(conn, shimRejectIdentity)
 		return
+	case bindInvalidState:
+		rt.cfg.Logger.Error("shim binding rejected because observer state has an invalid persisted started_at", "peer_pid", pid)
+		rt.reject(conn, shimRejectIdentity)
+		return
 	}
 	if hadOld && oldID != id {
 		rt.closeConn(oldID)

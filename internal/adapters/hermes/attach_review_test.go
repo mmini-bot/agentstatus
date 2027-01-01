@@ -558,6 +558,9 @@ func TestRestoredLastIdentityContinuityAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if st.LastIdentity == nil || st.LastIdentity.StartedAt == "" {
+		t.Fatalf("first bind did not persist started_at: %+v", st.LastIdentity)
+	}
 	stateDir := filepath.Dir(filepath.Dir(filepath.Dir(statePath)))
 
 	core2 := newTestCoreFromState(t, r, &now, stateDir, st)
@@ -568,6 +571,9 @@ func TestRestoredLastIdentityContinuityAcrossRestart(t *testing.T) {
 	snap := core2.snapshot()
 	if snap.Bound == nil || snap.Bound.Identity.PID != 77 || snap.Generation != 1 {
 		t.Fatalf("restart continuity changed generation: %+v", snap)
+	}
+	if !snap.Bound.Identity.StartedAt.Equal(now) {
+		t.Fatalf("restart reattach started_at = %v, want persisted %v", snap.Bound.Identity.StartedAt, now)
 	}
 	st2, err := readObserverState(statePath)
 	if err != nil {
@@ -584,6 +590,119 @@ func TestRestoredLastIdentityContinuityAcrossRestart(t *testing.T) {
 	}
 	if snap := core3.snapshot(); snap.Generation != 2 || snap.Bound == nil || snap.Bound.Identity.PID != 88 {
 		t.Fatalf("different identity generation = %+v", snap)
+	}
+}
+
+func TestRestoredLegacyIdentityKeepsStartedAtUnknown(t *testing.T) {
+	now := time.Unix(8100, 0)
+	r := newFakeReader()
+	r.set(77, "tok-77", true)
+	core, statePath := newTestCore(t, r, &now)
+	_ = core
+	initial, err := readObserverState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := ObserverStateFile{
+		ObserverID:   initial.ObserverID,
+		Generation:   1,
+		LastIdentity: &PersistedIdentity{PID: 77, StartToken: "tok-77"},
+	}
+	if err := writeObserverState(statePath, legacy); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(filepath.Dir(filepath.Dir(statePath)))
+
+	// Legacy reattach must not write a new bind time, so a failing persist
+	// hook cannot block the bind.
+	core2 := newTestCoreFromState(t, r, &now, stateDir, legacy)
+	persistCalls := 0
+	core2.persist = func(ObserverStateFile) error {
+		persistCalls++
+		return errors.New("disk full")
+	}
+	out := core2.admitShimIdentity(AttachIdentity{PID: 77, StartToken: "tok-77", StartedAt: now.Add(time.Minute)}, "peer_cred")
+	if out != bindNew {
+		t.Fatalf("legacy reattach outcome = %v, want bindNew", out)
+	}
+	if persistCalls != 0 {
+		t.Fatalf("legacy reattach attempted %d backfill write(s), want 0", persistCalls)
+	}
+	snap := core2.snapshot()
+	if snap.Bound == nil || snap.Bound.Identity.PID != 77 || snap.Generation != 1 {
+		t.Fatalf("legacy reattach binding = %+v", snap)
+	}
+	if !snap.Bound.Identity.StartedAt.IsZero() {
+		t.Fatalf("legacy reattach started_at = %v, want unknown", snap.Bound.Identity.StartedAt)
+	}
+	st, err := readObserverState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastIdentity == nil || st.LastIdentity.PID != 77 || st.LastIdentity.StartedAt != "" {
+		t.Fatalf("legacy persisted state after reattach = %+v", st.LastIdentity)
+	}
+
+	// Another restart with the same legacy state still binds with unknown
+	// started_at rather than inventing a bind time.
+	core3 := newTestCoreFromState(t, r, &now, stateDir, st)
+	if out := core3.admitShimIdentity(AttachIdentity{PID: 77, StartToken: "tok-77", StartedAt: now.Add(2 * time.Minute)}, "peer_cred"); out != bindNew {
+		t.Fatalf("second legacy reattach outcome = %v, want bindNew", out)
+	}
+	if bound := core3.snapshot().Bound; bound == nil || !bound.Identity.StartedAt.IsZero() {
+		t.Fatalf("second legacy reattach binding = %+v", bound)
+	}
+}
+
+func TestMalformedPersistedStartedAtFailsClosed(t *testing.T) {
+	now := time.Unix(8200, 0)
+	r := newFakeReader()
+	r.set(77, "tok-77", true)
+	core, statePath := newTestCore(t, r, &now)
+	_ = core
+	initial, err := readObserverState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed := ObserverStateFile{
+		ObserverID: initial.ObserverID,
+		Generation: 1,
+		LastIdentity: &PersistedIdentity{
+			PID:        77,
+			StartToken: "tok-77",
+			StartedAt:  "not-a-timestamp",
+		},
+	}
+	if err := writeObserverState(statePath, malformed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readObserverState(statePath); err == nil || !strings.Contains(err.Error(), "started_at") {
+		t.Fatalf("readObserverState malformed started_at error = %v, want started_at error", err)
+	}
+
+	// Even if a malformed state reaches the core directly, admission refuses
+	// the bind instead of replacing the recorded value.
+	stateDir := filepath.Dir(filepath.Dir(filepath.Dir(statePath)))
+	core2 := newTestCoreFromState(t, r, &now, stateDir, malformed)
+	persistCalls := 0
+	core2.persist = func(ObserverStateFile) error {
+		persistCalls++
+		return nil
+	}
+	out := core2.admitShimIdentity(AttachIdentity{PID: 77, StartToken: "tok-77", StartedAt: now.Add(time.Minute)}, "peer_cred")
+	if out != bindInvalidState {
+		t.Fatalf("malformed persisted state outcome = %v, want bindInvalidState", out)
+	}
+	if persistCalls != 0 {
+		t.Fatalf("malformed persisted state triggered %d persist call(s), want 0", persistCalls)
+	}
+	snap := core2.snapshot()
+	if snap.Bound != nil || snap.Generation != 1 {
+		t.Fatalf("malformed persisted state changed binding: %+v", snap)
+	}
+	st, err := readObserverState(statePath)
+	if err == nil {
+		t.Fatalf("malformed persisted state was rewritten: %+v", st)
 	}
 }
 

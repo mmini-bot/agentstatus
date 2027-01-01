@@ -43,6 +43,11 @@ type ObserverRecord struct {
 type PersistedIdentity struct {
 	PID        int    `json:"pid"`
 	StartToken string `json:"start_token"`
+	// StartedAt is the wall-clock start time already reported to the endpoint
+	// for this identity in hello.agent_started_at (UTC RFC3339 seconds). It is
+	// persisted so an observer restart rebinding the same PID and start token
+	// sends the same timestamp instead of a new bind time.
+	StartedAt string `json:"started_at,omitempty"`
 }
 
 // ObserverStateFile is stored at <state>/agents/<agent-id>/observer-state.json.
@@ -359,6 +364,11 @@ func readObserverState(path string) (ObserverStateFile, error) {
 	}
 	if st.Generation < 0 {
 		return st, fmt.Errorf("observer state %s has negative generation", path)
+	}
+	if st.LastIdentity != nil && st.LastIdentity.StartedAt != "" {
+		if _, err := parsePersistedStartedAt(st.LastIdentity.StartedAt); err != nil {
+			return st, fmt.Errorf("observer state %s: invalid last_identity.started_at: %w", path, err)
+		}
 	}
 	return st, nil
 }

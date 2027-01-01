@@ -37,6 +37,7 @@ type faultObserverSpec struct {
 	DialTimeoutMS      int    `json:"dial_timeout_ms"`
 	EventsStaleAfterMS int    `json:"events_stale_after_ms"`
 	PIDReuseMarker     string `json:"pid_reuse_marker"`
+	ClockOffsetMS      int    `json:"clock_offset_ms"`
 }
 
 type faultHarnessSpec struct {
@@ -122,6 +123,10 @@ func runFaultObserverHelper(spec faultObserverSpec) int {
 		ProgressMinInterval: 20 * time.Millisecond,
 		EventsStaleAfter:    ms(spec.EventsStaleAfterMS, 5*time.Second),
 		Logger:              slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	}
+	if spec.ClockOffsetMS != 0 {
+		offset := time.Duration(spec.ClockOffsetMS) * time.Millisecond
+		cfg.Now = func() time.Time { return time.Now().Add(offset) }
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()

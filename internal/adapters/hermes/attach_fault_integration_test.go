@@ -912,6 +912,17 @@ func TestAttachFaultUnixObserverKillAndRestart(t *testing.T) {
 		if oldPID != h.pid() || oldStart == "" {
 			t.Fatalf("initial identity = (%d, %q), want (%d, non-empty)", oldPID, oldStart, h.pid())
 		}
+		beforeStarted := before.Runtime.StartedAt
+		if beforeStarted == "" {
+			t.Fatal("initial snapshot has an empty runtime.started_at")
+		}
+		persisted, err := readObserverState(e.statePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if persisted.LastIdentity == nil || persisted.LastIdentity.StartedAt != beforeStarted {
+			t.Fatalf("persisted identity start = %+v, want started_at %q", persisted.LastIdentity, beforeStarted)
+		}
 		monitor := startFaultGoneMonitor(ep)
 		defer monitor.assertNoGone(t)
 
@@ -926,12 +937,16 @@ func TestAttachFaultUnixObserverKillAndRestart(t *testing.T) {
 		if gone, _ := ep.Store().IsGone(); gone {
 			t.Fatal("agent went gone immediately after observer kill")
 		}
-		newObserver, newRec := startFaultObserver(t, e, layout.AdapterSocket, nil)
+		// Move the restarted observer's clock by -5s: its bind time differs
+		// from the first bind by well over one second without sleeping.
+		newObserver, newRec := startFaultObserver(t, e, layout.AdapterSocket, func(spec *faultObserverSpec) {
+			spec.ClockOffsetMS = -5000
+		})
 		_ = newObserver
 		if newRec.ObserverInstance == oldRec.ObserverInstance {
 			t.Fatal("restarted observer reused observer_instance")
 		}
-		waitFaultSnapshot(t, ep, 3*time.Second, "same-H reattach after observer restart", func(s endpoint.Snapshot) bool {
+		after := waitFaultSnapshot(t, ep, 3*time.Second, "same-H reattach after observer restart", func(s endpoint.Snapshot) bool {
 			return s.ObserverConnected != nil && *s.ObserverConnected &&
 				s.ObserverState == "attached" &&
 				s.Observation == "full" &&
@@ -946,6 +961,75 @@ func TestAttachFaultUnixObserverKillAndRestart(t *testing.T) {
 		}
 		if snap := ep.Store().Snapshot(); snap.Generation == nil || *snap.Generation != oldGen {
 			t.Fatalf("generation after same-H observer restart = %v, want %d", snap.Generation, oldGen)
+		}
+		if after.Runtime.StartedAt != beforeStarted {
+			t.Fatalf("runtime.started_at after same-H observer restart = %q, want %q", after.Runtime.StartedAt, beforeStarted)
+		}
+	})
+
+	t.Run("restart within grace with legacy state lacking started_at", func(t *testing.T) {
+		e := newFaultEnv(t)
+		const restartGrace = 15 * time.Second
+		ep, layout := startFaultEndpoint(e, restartGrace)
+		oldObserver, _ := startFaultObserver(t, e, layout.AdapterSocket, nil)
+		h := startFaultHarness(t, e)
+		h.waitEvent(t, "shim_connected", 3*time.Second)
+		before := waitFaultFullBusy(t, ep, h)
+		oldPID, oldStart := ep.Store().ProcessIdentity()
+		oldGen := int64(0)
+		if before.Generation != nil {
+			oldGen = *before.Generation
+		}
+		beforeStarted := before.Runtime.StartedAt
+		if beforeStarted == "" {
+			t.Fatal("initial snapshot has an empty runtime.started_at")
+		}
+		monitor := startFaultGoneMonitor(ep)
+		defer monitor.assertNoGone(t)
+
+		oldObserver.kill9(t)
+		waitFaultCond(t, 2*time.Second, "observer-down grace entry", func() bool {
+			return ep.Store().LastObserverDownTransition().Count >= 1
+		})
+		state, err := readObserverState(e.statePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.LastIdentity == nil || state.LastIdentity.StartedAt != beforeStarted {
+			t.Fatalf("persisted identity before legacy rewrite = %+v, want started_at %q", state.LastIdentity, beforeStarted)
+		}
+		state.LastIdentity.StartedAt = ""
+		if err := writeObserverState(e.statePath(), state); err != nil {
+			t.Fatal(err)
+		}
+
+		// The restarted observer's new bind time differs from the endpoint's
+		// already-fixed value; omitting agent_started_at must keep that value.
+		_, _ = startFaultObserver(t, e, layout.AdapterSocket, func(spec *faultObserverSpec) {
+			spec.ClockOffsetMS = -5000
+		})
+		after := waitFaultSnapshot(t, ep, 3*time.Second, "legacy-state same-H reattach after observer restart", func(s endpoint.Snapshot) bool {
+			return s.ObserverConnected != nil && *s.ObserverConnected &&
+				s.ObserverState == "attached" &&
+				s.Observation == "full" &&
+				s.ShimMissing != nil && !*s.ShimMissing
+		})
+		pid, start := ep.Store().ProcessIdentity()
+		if pid != oldPID || start != oldStart {
+			t.Fatalf("identity after legacy-state observer restart = (%d, %q), want (%d, %q)", pid, start, oldPID, oldStart)
+		}
+		if snap := ep.Store().Snapshot(); snap.Generation == nil || *snap.Generation != oldGen {
+			t.Fatalf("generation after legacy-state observer restart = %v, want %d", snap.Generation, oldGen)
+		}
+		if after.Runtime.StartedAt != beforeStarted {
+			t.Fatalf("runtime.started_at after legacy-state same-H observer restart = %q, want endpoint-fixed %q", after.Runtime.StartedAt, beforeStarted)
+		}
+		persisted, err := readObserverState(e.statePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if persisted.LastIdentity == nil || persisted.LastIdentity.PID != oldPID || persisted.LastIdentity.StartedAt != "" {
+			t.Fatalf("legacy persisted state after reattach = %+v, want started_at left unknown", persisted.LastIdentity)
 		}
 	})
 }

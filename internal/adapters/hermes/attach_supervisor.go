@@ -103,5 +103,7 @@ func (rt *attachRuntime) supervisorScanOnce() {
 		rt.core.notifyChange()
 	case bindPersistFailed:
 		rt.cfg.Logger.Warn("supervisor binding rejected because observer state could not be persisted", "pid", pid)
+	case bindInvalidState:
+		rt.cfg.Logger.Error("supervisor binding rejected because observer state has an invalid persisted started_at", "pid", pid)
 	}
 }
