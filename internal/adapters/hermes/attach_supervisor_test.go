@@ -73,8 +73,9 @@ func TestSupervisorOnlyDiscoveryBindsPlatformReaderStubs(t *testing.T) {
 		{
 			name: "windows reader seam", ref: "hermes", pid: 702, token: "tok-702",
 			sup: &WindowsSupervisorReader{
-				ImageGlob:     `C:\Hermes\python.exe`,
-				ListProcesses: func() ([]int, error) { return []int{10, 702, 20}, nil },
+				ImageGlob:      `C:\Hermes\python.exe`,
+				ListProcesses:  func() ([]int, error) { return []int{10, 702, 20}, nil },
+				ProcessSession: func(int) (uint32, error) { return windowsUnknownSessionID, nil },
 				ProcessImage: func(pid int) (string, error) {
 					switch pid {
 					case 702:
@@ -514,6 +515,7 @@ func TestWindowsSupervisorReaderDiscoverySeam(t *testing.T) {
 		ListProcesses: func() ([]int, error) {
 			return []int{10, 20, 30}, nil
 		},
+		ProcessSession: func(int) (uint32, error) { return windowsUnknownSessionID, nil },
 		ProcessImage: func(pid int) (string, error) {
 			switch pid {
 			case 10:
@@ -681,8 +683,9 @@ func TestSupervisorScanRejectsStaleGenerationAfterBindAndExit(t *testing.T) {
 
 func TestWindowsSupervisorReaderFailsClosedOnUnreadableCandidate(t *testing.T) {
 	reader := &WindowsSupervisorReader{
-		ImageGlob:     `C:\Hermes\*.exe`,
-		ListProcesses: func() ([]int, error) { return []int{10, 20}, nil },
+		ImageGlob:      `C:\Hermes\*.exe`,
+		ListProcesses:  func() ([]int, error) { return []int{10, 20}, nil },
+		ProcessSession: func(int) (uint32, error) { return windowsUnknownSessionID, nil },
 		ProcessImage: func(pid int) (string, error) {
 			if pid == 10 {
 				return `C:\Hermes\python.exe`, nil
