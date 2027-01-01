@@ -379,11 +379,13 @@ func TestServeStaticAttachCannotCrossToRosterRestart(t *testing.T) {
 	if after.Runtime.Harness == "roster-harness" {
 		t.Fatalf("existing attachment crossed to roster backend: %+v", after)
 	}
-	// A fresh remote store with no bound instance also gets no snapshot,
-	// because the status server rejects every connection on a roster backend.
+	// A fresh same-user remote store receives only the non-sensitive snapshot
+	// from the roster-backed status socket; the sensitive block stays absent.
 	unbound := &remoteStore{agentID: agentID, socket: layout.StatusSocket, timeout: time.Second}
-	if snap := unbound.Snapshot(); snap.Availability.Effective != endpoint.StateUnknown {
-		t.Fatalf("unbound status connection received roster snapshot: %+v", snap)
+	if snap := unbound.Snapshot(); snap.Runtime.Harness != "roster-harness" {
+		t.Fatalf("unbound same-user status connection missed roster snapshot: %+v", snap)
+	} else if snap.Sensitive != nil {
+		t.Fatalf("unbound roster status snapshot included sensitive block: %+v", snap.Sensitive)
 	}
 	if err := RunStdioAttach(context.Background(), agentID, runtimeDir, policy.LevelRuntime, logger); err == nil {
 		t.Fatal("fresh attach to roster-backed endpoint was allowed")

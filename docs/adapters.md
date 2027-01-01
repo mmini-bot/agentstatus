@@ -813,9 +813,18 @@ failures are not treated as exclusions: a same-session candidate that could
 still match is unresolved and fails the scan closed. The
 scan re-resolves the supervisor pid between the two start-token reads and
 rejects a changed candidate. A later same-H shim connection upgrades the
-source in-session without a new hello, and the scan stops while an identity is
-bound; negotiated hello capabilities do not change in-session, so progress is
-not sent until a session is negotiated with progress. Unreadable or ambiguous
+source in-session without a new hello or generation bump, and the scan stops
+while an identity is bound; negotiated hello capabilities do not change
+in-session, so progress is not sent until a session is negotiated with
+progress. When supervisor discovery binds a launcher/wrapper process (for
+example a macOS launchd job running `osascript` that starts the harness as a
+child) and a verified same-user shim connects from a bounded parent-pid
+descendant of that bound pid, the observer keeps the bound supervisor pid,
+start token and start time, attaches the shim to that binding, and upgrades
+the reported source to `peer_cred` with full observation and
+`shim_missing:false`. An unrelated live pid is still rejected as an identity
+conflict, and a shim that fails required supervisor corroboration is still
+rejected. Unreadable or ambiguous
 supervisor state fails closed and binds nothing. The observer keeps reporting
 liveness for the bound harness when the shim disconnects: its `runtime` update
 switches to `observation:"liveness_only"` with `shim_missing:true`, and a
@@ -1017,7 +1026,9 @@ agentstatus adapter hermes install-observer \
   nothing. Installation is idempotent; an existing different definition is
   left untouched and refused unless `--force` is given.
 - macOS writes `~/Library/LaunchAgents/<service>.observer.<agent-id>.plist`
-  with `RunAtLoad`, `KeepAlive`, `ThrottleInterval=5` and
+  with `RunAtLoad`, `KeepAlive` as a dict with `SuccessfulExit=false`
+  (restart only after a non-zero exit, so a clean exit 0 when another
+  observer holds the lock does not loop), `ThrottleInterval=5` and
   `ProcessType=Background`, logs under `~/Library/Logs/<service>/`, and runs
   `launchctl bootstrap gui/$UID <plist>`.
 - Linux user scope writes
@@ -1047,7 +1058,12 @@ snapshot reports both `supervision:"external"` and `observation:"full"` (with
 the observer and shim connected, and explicit `identity_source:"peer_cred"`).
 An unreachable endpoint status socket, missing identity or connection fields,
 connection error such as permission denial, stale identity, disconnected
-observer, or degraded observation fails the check; it is never skipped. These
+observer, or degraded observation fails the check; it is never skipped. On
+Unix when socket token auth is disabled the local status socket serves the
+non-sensitive snapshot (`sensitive` cleared) to same-user peers, including
+roster-backed endpoints, so this check works there; cross-user peers are still
+refused. On Windows the socket token credential and the roster-backed status
+snapshot refusal remain unchanged. These
 are the migration acceptance criteria, so `doctor` is suitable as the
 post-migration gate. `--json` prints one report object with `pass` and a
 `checks` array.

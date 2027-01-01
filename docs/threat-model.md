@@ -259,7 +259,15 @@ the design, residual risk, and what backs the mitigation.
 - Mitigation: Attach is read-only. No write tools exist on any transport.
 - Residual: Who can attach depends on the socket's filesystem permissions.
   R-05: the attach socket is created with no access for other users unless
-  the operator opts in, and the level it grants is documented.
+  the operator opts in, and the level it grants is documented. The endpoint's
+  local status socket serves only the non-sensitive snapshot (the sensitive
+  block is always cleared) on Unix when socket token auth is disabled, and
+  only to a same-user peer credential, including on roster-backed endpoints;
+  cross-user peers are refused. On roster-backed endpoints the unauthenticated
+  local status socket still refuses `watch`, and unauthenticated fixed-level
+  stdio/MCP attach remains refused. Same-user processes are already inside
+  the trust zone (section 6 item 1); on Windows the socket token credential
+  and the roster-backed status snapshot refusal remain unchanged.
 - Backed by: T-ATTACH-MODE (checks socket mode after creation).
   T-ATTACH-NOWRITE (the tool list is empty of write tools).
 
@@ -934,9 +942,11 @@ These are deliberate. Each states the deployment assumption that makes it
 acceptable.
 
 1. **Same-user and root on the agent host.** They can read endpoint memory,
-   pose as the adapter, replace the endpoint and read keys. Why accepted:
-   the agent itself runs as this user, so anyone who has that user already
-   has the agent. Separate agents by Unix user, not by agentstatus.
+   pose as the adapter, replace the endpoint, read keys and read the local
+   non-sensitive status snapshot over the Unix status socket (including on
+   roster-backed endpoints). Why accepted: the agent itself runs as this
+   user, so anyone who has that user already has the agent. Separate agents
+   by Unix user, not by agentstatus.
 2. **The truth of status.** A compromised harness or adapter can report
    anything. Why accepted: agentstatus shows what an agent says about
    itself. Attestation would need a different trust root.

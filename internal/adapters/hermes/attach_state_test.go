@@ -230,7 +230,7 @@ func TestAttachStateMachineRowsAndGeneration(t *testing.T) {
 	}
 }
 
-func TestSourceUpgradeIncrementsGenerationWithoutRehello(t *testing.T) {
+func TestSourceUpgradeKeepsGenerationWithoutRehello(t *testing.T) {
 	now := time.Unix(4000, 0)
 	r := newFakeReader()
 	r.set(30, "tok-30", true)
@@ -247,13 +247,13 @@ func TestSourceUpgradeIncrementsGenerationWithoutRehello(t *testing.T) {
 		t.Fatalf("source upgrade = %v", out)
 	}
 	snap = core.snapshot()
-	if snap.Generation != 2 || snap.Bound.Source != "peer_cred" {
+	if snap.Generation != 1 || snap.Bound.Source != "peer_cred" || !snap.Bound.Identity.sameProcess(id) {
 		t.Fatalf("after upgrade: %+v", snap)
 	}
 	if out := core.admitShimIdentity(id, "peer_cred"); out != bindReconnect {
 		t.Fatalf("same-H reconnect after upgrade = %v", out)
 	}
-	if core.snapshot().Generation != 2 {
+	if core.snapshot().Generation != 1 {
 		t.Fatal("same-H reconnect after upgrade bumped generation")
 	}
 }

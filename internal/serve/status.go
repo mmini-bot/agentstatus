@@ -24,23 +24,36 @@ import (
 )
 
 // statusServer serves read-only snapshots over a private local Unix socket for
-// `agentstatus serve --stdio --attach <agent-id>`. It never includes the
-// sensitive block.
+// `agentstatus serve --stdio --attach <agent-id>` and local operator tools
+// such as the attach observer doctor. It never includes the sensitive block.
+// On Unix when socket token auth is disabled, the handler accepts only
+// same-user peers; roster-backed endpoints may serve that non-sensitive
+// snapshot to the same user (doctor needs it), but keep watch and
+// cross-user access refused. On Windows socket token auth is always enabled
+// and the roster-backed snapshot refusal remains in the authenticated path.
 type statusServer struct {
-	path          string
-	ln            *net.UnixListener
-	credential    *socketauth.ServerCredential
-	done          chan struct{}
-	closed        sync.Once
-	closeErr      error
-	logger        *slog.Logger
-	rosterBackend bool
+	path            string
+	ln              *net.UnixListener
+	credential      *socketauth.ServerCredential
+	done            chan struct{}
+	closed          sync.Once
+	closeErr        error
+	logger          *slog.Logger
+	rosterBackend   bool
+	peerCredentials func(net.Conn) (adapter.Peer, error)
 
 	watchMu    sync.Mutex
 	watchConns map[*net.UnixConn]struct{}
 }
 
 func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger, rosterBackend bool) (*statusServer, error) {
+	return startStatusServerWithPeerCredentials(path, store, logger, rosterBackend, nil)
+}
+
+func startStatusServerWithPeerCredentials(path string, store *endpoint.Store, logger *slog.Logger, rosterBackend bool, peerCredentials func(net.Conn) (adapter.Peer, error)) (*statusServer, error) {
+	if peerCredentials == nil {
+		peerCredentials = adapter.PeerCredentials
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -84,13 +97,14 @@ func startStatusServer(path string, store *endpoint.Store, logger *slog.Logger, 
 		return nil, err
 	}
 	s := &statusServer{
-		path:          path,
-		ln:            ln,
-		credential:    credential,
-		done:          make(chan struct{}),
-		logger:        logger,
-		rosterBackend: rosterBackend,
-		watchConns:    make(map[*net.UnixConn]struct{}),
+		path:            path,
+		ln:              ln,
+		credential:      credential,
+		done:            make(chan struct{}),
+		logger:          logger,
+		rosterBackend:   rosterBackend,
+		peerCredentials: peerCredentials,
+		watchConns:      make(map[*net.UnixConn]struct{}),
 	}
 	go s.acceptLoop(store, credential)
 	return s, nil
@@ -116,13 +130,11 @@ func (s *statusServer) acceptLoop(store *endpoint.Store, credential *socketauth.
 func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 	defer conn.Close()
 	if !socketauth.Enabled() {
-		// Roster-backed endpoints never serve unauthenticated snapshots over the
-		// local status socket. Check on every connection so a restart cannot
-		// expose snapshots to an attachment from a previous static endpoint.
-		if s.rosterBackend {
-			return
-		}
-		peer, err := adapter.PeerCredentials(conn)
+		// Unix status socket requests require a same-user peer credential on
+		// every connection. Roster-backed endpoints serve only the non-sensitive
+		// snapshot (sensitive is cleared below) to that same user; watch remains
+		// refused for them so authenticated MCP attach stays the only watch path.
+		peer, err := s.peerCredentials(conn)
 		if err != nil || !peer.SameUser() {
 			return
 		}
@@ -150,6 +162,9 @@ func (s *statusServer) handle(conn *net.UnixConn, store *endpoint.Store) {
 		}
 	}
 	if request == "watch" {
+		if !socketauth.Enabled() && s.rosterBackend {
+			return
+		}
 		_ = conn.SetDeadline(time.Time{})
 		s.handleWatch(conn, store)
 		return

@@ -56,9 +56,12 @@ type AttachConfig struct {
 	SupervisorPollInterval time.Duration
 
 	// Internal test hooks. testTransport forces a listener transport on any
-	// host ("tcp") and testTCPPeerPID injects the TCP owning-pid lookup.
+	// host ("tcp"), testTCPPeerPID injects the TCP owning-pid lookup, and
+	// testParentOf injects the parent-pid lookup used for supervisor-bound
+	// descendant admission.
 	testTransport  string
 	testTCPPeerPID func(net.Conn) (int, error)
+	testParentOf   func(pid int) (int, error)
 }
 
 func (c *AttachConfig) normalize() error {

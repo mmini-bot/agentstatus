@@ -570,7 +570,7 @@ func TestSupervisorToTokenSourceUpgrade(t *testing.T) {
 		t.Fatalf("token source upgrade = %v", out)
 	}
 	snap := core.snapshot()
-	if snap.Bound == nil || snap.Bound.Source != "token" || snap.Generation != 2 {
+	if snap.Bound == nil || snap.Bound.Source != "token" || snap.Generation != 1 {
 		t.Fatalf("after token upgrade: %+v", snap)
 	}
 }

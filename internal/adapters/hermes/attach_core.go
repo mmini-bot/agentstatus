@@ -69,6 +69,15 @@ type attachBinding struct {
 	Identity     AttachIdentity
 	Source       string
 	Corroborated bool
+	// supervisorDerived records that Identity was discovered through the
+	// native supervisor and has not yet been directly verified by a same-PID
+	// shim connection. It gates only the initial descendant admission.
+	supervisorDerived bool
+	// acceptedDescendant is the pid and start token of the single descendant
+	// shim process accepted for a supervisor-bound wrapper. It is recorded on
+	// first descendant admission and persists across shim disconnects until
+	// the binding exits or is replaced; only this exact process may reconnect.
+	acceptedDescendant *AttachIdentity
 }
 
 type attachExitNotice struct {
@@ -114,6 +123,7 @@ type attachCore struct {
 
 	statePath        string
 	persist          func(ObserverStateFile) error
+	parentOf         func(int) (int, error)
 	observerID       string
 	instance         string
 	observerPID      int
@@ -126,7 +136,8 @@ type attachCore struct {
 	shimConnected    bool
 	shimSession      string
 	shimConnID       uint64
-	shimConnIdentity AttachIdentity
+	shimConnIdentity AttachIdentity // bound identity attributed to the connection
+	shimPeerIdentity AttachIdentity // actual verified shim process identity
 	lastShimEventAt  time.Time
 	shimSeq          int64
 	hasShimSeq       bool
@@ -161,11 +172,21 @@ func newAttachCore(cfg *AttachConfig, log *slog.Logger, state ObserverStateFile)
 		staleAfter = 15 * time.Second
 	}
 	statePath := cfg.statePath()
+	parentOf := cfg.testParentOf
+	if parentOf == nil {
+		if launchd, ok := cfg.Supervisor.(*LaunchdSupervisorReader); ok && launchd.ParentOf != nil {
+			parentOf = launchd.ParentOf
+		}
+	}
+	if parentOf == nil {
+		parentOf = readParentPID
+	}
 	c := &attachCore{
 		log:              log,
 		now:              nowFn,
 		read:             reader,
 		statePath:        statePath,
+		parentOf:         parentOf,
 		observerID:       state.ObserverID,
 		instance:         instance,
 		observerPID:      osGetpid(),
@@ -281,7 +302,10 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 				// restarts.
 				id.StartedAt = time.Time{}
 			}
-			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
+			c.bound = &attachBinding{
+				Identity: id, Source: source, Corroborated: corroborated,
+				supervisorDerived: source == "supervisor",
+			}
 			c.conflict = false
 			outcome = bindNew
 			resetCounters = true
@@ -294,7 +318,10 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			}
 			c.generation = newGeneration
 			c.lastIdentity = newLast
-			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
+			c.bound = &attachBinding{
+				Identity: id, Source: source, Corroborated: corroborated,
+				supervisorDerived: source == "supervisor",
+			}
 			c.conflict = false
 			outcome = bindNew
 			resetCounters = true
@@ -303,14 +330,13 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 		cur := c.bound.Identity
 		if cur.sameProcess(id) {
 			if c.bound.Source == "supervisor" && (source == "peer_cred" || source == "token") {
-				newGeneration := c.generation + 1
-				if err := c.persistState(newGeneration, c.lastIdentity); err != nil {
-					c.log.Warn("observer state persist failed; refusing source upgrade", "error", err)
-					return bindPersistFailed, 0, false
-				}
-				c.generation = newGeneration
+				// A same-identity shim upgrades the source in-session without a
+				// new generation: the monitored identity did not change.
 				c.bound.Source = source
 				c.bound.Corroborated = corroborated
+				// A directly verified equal-PID shim consumes the initial
+				// supervisor descendant exception; later descendants are conflicts.
+				c.bound.supervisorDerived = false
 				outcome = bindUpgrade
 			} else {
 				if install != nil {
@@ -318,6 +344,37 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 				}
 				outcome = bindReconnect
 			}
+		} else if c.bound.acceptedDescendant != nil && id.sameProcess(*c.bound.acceptedDescendant) && c.liveLocked(cur) {
+			// The accepted descendant reconnected after a shim disconnect.
+			// Keep the bound wrapper identity and accepted association; this
+			// is the same-H reconnect path without a new hello or generation.
+			// A dead bound wrapper takes the normal dead-binding replacement
+			// path below instead of keeping a dead identity bound.
+			if install != nil {
+				c.bound.Corroborated = corroborated
+			}
+			outcome = bindReconnect
+		} else if c.bound.acceptedDescendant != nil && id.PID == c.bound.acceptedDescendant.PID && c.liveLocked(cur) {
+			// PID reuse of the accepted descendant while the bound wrapper is
+			// still live: same pid with a different start token is a different
+			// process and must not replace the live binding. If the bound
+			// wrapper is dead, fall through to dead-binding replacement.
+			c.conflict = true
+			return bindConflict, 0, false
+		} else if c.bound.Source == "supervisor" && c.bound.supervisorDerived &&
+			c.bound.acceptedDescendant == nil && source == "peer_cred" &&
+			c.liveLocked(cur) && c.descendantOfBoundLocked(id) {
+			// Supervisor discovery can bind a launcher/wrapper process whose
+			// child is the harness that owns the shim. Keep the bound wrapper
+			// identity and attach the verified descendant shim to it. The
+			// first shim connection upgrades the reported source and records
+			// the single accepted descendant for later same-H reconnects.
+			accepted := id
+			c.bound.acceptedDescendant = &accepted
+			c.bound.Source = "peer_cred"
+			c.bound.Corroborated = corroborated
+			c.bound.supervisorDerived = false
+			outcome = bindUpgrade
 		} else if c.liveLocked(cur) {
 			c.conflict = true
 			return bindConflict, 0, false
@@ -333,7 +390,10 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			c.exitNotices = append(c.exitNotices, attachExitNotice{Identity: old.Identity, At: now, Via: "poll"})
 			c.generation = newGeneration
 			c.lastIdentity = newLast
-			c.bound = &attachBinding{Identity: id, Source: source, Corroborated: corroborated}
+			c.bound = &attachBinding{
+				Identity: id, Source: source, Corroborated: corroborated,
+				supervisorDerived: source == "supervisor",
+			}
 			c.conflict = false
 			outcome = bindReplaced
 			resetCounters = true
@@ -351,7 +411,8 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 		c.shimConnID = install.connID
 		c.shimSession = install.nonce
 		c.shimConnected = true
-		c.shimConnIdentity = id
+		c.shimConnIdentity = c.bound.Identity
+		c.shimPeerIdentity = id
 		c.lastShimEventAt = install.now
 		if install.reset != nil && (outcome == bindNew || outcome == bindReplaced) {
 			install.reset()
@@ -361,6 +422,31 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 		}
 	}
 	return outcome, oldID, hadOld
+}
+
+// descendantOfBoundLocked reports whether candidate is a bounded parent-pid
+// descendant of the currently bound supervisor-discovered process. Equal PIDs
+// are handled by sameProcess before this check so a PID-reuse token change is
+// never treated as an alias.
+func (c *attachCore) descendantOfBoundLocked(candidate AttachIdentity) bool {
+	if c.bound == nil {
+		return false
+	}
+	boundPID := c.bound.Identity.PID
+	if candidate.PID <= 0 || candidate.PID == boundPID {
+		return false
+	}
+	parentOf := c.parentOf
+	if parentOf == nil {
+		parentOf = readParentPID
+	}
+	ok, err := IsDescendantWithin(candidate.PID, boundPID, parentOf, maxDescendantHops)
+	if err != nil {
+		c.log.Debug("descendant check failed; treating shim identity as unrelated",
+			"peer_pid", candidate.PID, "bound_pid", boundPID, "error", err)
+		return false
+	}
+	return ok
 }
 
 func (c *attachCore) admitShimIdentity(id AttachIdentity, source string) bindOutcome {
@@ -467,6 +553,7 @@ func (c *attachCore) pollExitAndReset(now time.Time, reset func(), onShimDisconn
 	c.shimSession = ""
 	c.shimConnID = 0
 	c.shimConnIdentity = AttachIdentity{}
+	c.shimPeerIdentity = AttachIdentity{}
 	c.shimSeq = 0
 	c.hasShimSeq = false
 	c.droppedEvents = 0
@@ -498,8 +585,14 @@ func (c *attachCore) setShimConnection(connID uint64, nonce string, now time.Tim
 	c.shimConnected = true
 	if c.bound != nil {
 		c.shimConnIdentity = c.bound.Identity
+		if c.bound.acceptedDescendant != nil {
+			c.shimPeerIdentity = *c.bound.acceptedDescendant
+		} else {
+			c.shimPeerIdentity = c.bound.Identity
+		}
 	} else {
 		c.shimConnIdentity = AttachIdentity{}
+		c.shimPeerIdentity = AttachIdentity{}
 	}
 	c.lastShimEventAt = now
 	c.mu.Unlock()
@@ -534,13 +627,14 @@ func (c *attachCore) disconnectShim(connID uint64, identity AttachIdentity, onDi
 func (c *attachCore) disconnectShimLocked(connID uint64, identity AttachIdentity, onDisconnected func()) bool {
 	if c.shimConnID != connID || c.bound == nil ||
 		!c.shimConnIdentity.sameProcess(c.bound.Identity) ||
-		!identity.sameProcess(c.bound.Identity) {
+		(!identity.sameProcess(c.shimPeerIdentity) && !identity.sameProcess(c.shimConnIdentity)) {
 		return false
 	}
 	c.shimConnID = 0
 	c.shimSession = ""
 	c.shimConnected = false
 	c.shimConnIdentity = AttachIdentity{}
+	c.shimPeerIdentity = AttachIdentity{}
 	if onDisconnected != nil {
 		onDisconnected()
 	}

@@ -7,6 +7,23 @@ members are allowed within version 1, while removals, renames or semantic
 changes require a new schema version (see `docs/schema-v1.md` and
 "Compatibility" in `docs/adapters.md`).
 
+## 1.1.1
+
+- Fix macOS attach launchd wrapper identity: when supervisor discovery binds a
+  launcher/wrapper pid P and a verified same-user shim connects from a bounded
+  parent-pid descendant Q of P, keep the bound P identity unchanged, attach the
+  shim, upgrade the reported identity source to `peer_cred` with full
+  observation, and do not re-hello or bump the generation. Unrelated live pids
+  remain conflicts and failed required corroboration is still rejected.
+- Fix `doctor` endpoint_snapshot on roster-backed endpoints on Unix: the local
+  status socket serves the non-sensitive snapshot (sensitive block cleared) to
+  same-user peers when socket token auth is disabled, while cross-user peers,
+  roster watch access and the Windows socketauth/roster-refusal path stay
+  unchanged.
+- Fix the generated launchd observer plist: `KeepAlive` is now
+  `{SuccessfulExit=false}` so launchd restarts only after a non-zero exit and a
+  clean exit 0 (lock held) no longer loops.
+
 ## 1.1.0
 
 - Observer restarts keep hello.agent_started_at stable for the same harness

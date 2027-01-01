@@ -110,9 +110,9 @@ sidecar attach --agent-id ID --adapter-socket PATH
 These flags are also written to `observer.conf.json` next to the discovery record, so `sidecar doctor` and the migration tool can read them back.
 
 **macOS (launchd user agent)**
-- `~/Library/LaunchAgents/<svc>.observer.<agent-id>.plist` with `RunAtLoad=true`, `KeepAlive=true`, `ProcessType=Background`, `ThrottleInterval=5`, and stdout/stderr under `~/Library/Logs/<svc>/`.
+- `~/Library/LaunchAgents/<svc>.observer.<agent-id>.plist` with `RunAtLoad=true`, `KeepAlive` dict `{SuccessfulExit=false}`, `ProcessType=Background`, `ThrottleInterval=5`, and stdout/stderr under `~/Library/Logs/<svc>/`.
 - Loaded with `launchctl bootstrap gui/$UID <plist>`.
-- launchd restarts it on exit. A harness restart never affects it, because it is a separate job.
+- launchd restarts it only after a non-zero exit; a clean exit 0 (for example when another observer holds the lock) does not loop. A harness restart never affects it, because it is a separate job.
 
 **Linux (systemd user or system)**
 - User: `~/.config/systemd/user/<svc>-observer@.service`, enabled as `<svc>-observer@<agent-id>.service`, `WantedBy=default.target`.
@@ -130,7 +130,7 @@ These flags are also written to `observer.conf.json` next to the discovery recor
 
 **Singleton and restart of the observer itself**
 - At start, the observer takes an exclusive lock on `<state>/agents/<id>/observer.lock`: `syscall.Flock(LOCK_EX|LOCK_NB)` on Unix, `LockFileEx` through `syscall.NewLazyDLL("kernel32.dll")` on Windows.
-- If the lock is held, it exits 0 after logging, so systemd and launchd do not count a failure. On Linux that requires `SuccessExitStatus=0` together with `Restart=always` and a 30 s restart delay for that exit code. The simpler option is to sleep 30 s, then exit. Recommended: sleep, then exit.
+- If the lock is held, it exits 0 after logging. The generated launchd plist uses `KeepAlive` `{SuccessfulExit=false}`, so launchd does not restart a clean exit 0 and there is no lock-held loop. On systemd the unit keeps `Restart=always`; a `SuccessExitStatus=0` plus a restart delay, or sleeping before exit, remains the documented way to avoid a lock-held restart loop there.
 - The observer keeps nothing it cannot rebuild. On restart it rediscovers the harness through the supervisor and waits for the shim to reconnect (section 2.5).
 
 ### 2.3 Discovery without parent environment
@@ -220,9 +220,10 @@ Scanned immediately on observer start and every 2 s while unbound (only when `--
   fails closed and refuses the bind. A different identity persists and reports
   its own bind time.
 - Bound to H, new shim connection with the same H -> attach the shim to the existing session. No new hello and no flap. This is the **shim reconnect** case.
-- Bound to H, a different verified H' arrives, and H still verifies live -> **conflict**: two harness instances. Keep H, reject H' (the shim gets `{"type":"shim_reject","reason":"conflict"}`), log it, and set `conflict:true` in the next heartbeat. The supervisor decides which instance is real. If the supervisor pid equals H', switch to H'. Every identity change (new bind, exit, source upgrade) increments the observer `generation`; a same-H reconnect keeps it unchanged.
+- Bound to H, a different verified H' arrives, and H still verifies live -> **conflict**: two harness instances. Keep H, reject H' (the shim gets `{"type":"shim_reject","reason":"conflict"}`), log it, and set `conflict:true` in the next heartbeat. The supervisor decides which instance is real. If the supervisor pid equals H', switch to H'. Every identity change (new bind, exit, replacement) increments the observer `generation`; a same-H reconnect or source upgrade keeps it unchanged.
+- Bound to H discovered from the supervisor (`identity_source:"supervisor"`), and a verified same-user shim connects as a bounded parent-pid descendant Q of the bound pid P (P != Q) -> keep the bound identity P unchanged (pid, start token, started_at), attach the shim to that binding, and upgrade the reported source to `peer_cred` with `observation:"full"` and `shim_missing:false`. There is no new hello and no generation bump because the bound identity did not change. A live unrelated pid is still a conflict, and a shim failing required corroboration is still rejected.
 - Bound to H, and H fails verification (exit event, or the token changed, meaning **PID reuse**) -> H is dead. Send a final `runtime` with `exit_observed`, close the adapter session, and go back to unbound. A process that later sits on the same pid with a different token is a new identity. It is bound only after passing the full procedure.
-- An upgrade from source 2 to source 1 (or to the Windows `token` source) for the same H is an in-session `runtime` update (`identity_source` changes). There is no re-hello.
+- An upgrade from source 2 to source 1 (or to the Windows `token` source) for the same H, including a verified descendant shim attached to a supervisor-discovered wrapper pid, is an in-session `runtime` update (`identity_source` changes). There is no re-hello and no generation bump because the bound identity did not change.
 
 **Exit detection** (immediate, with polling every 1 s as fallback):
 - Linux: `pidfd_open` through `syscall.Syscall(SYS_PIDFD_OPEN=434)`, then poll. If ENOSYS, fall back to polling.
