@@ -51,12 +51,17 @@ func attachObservation(snap attachSnapshot) string {
 	return "liveness_only"
 }
 
+func attachShimMissing(snap attachSnapshot) bool {
+	return snap.Bound != nil && !snap.ShimConnected
+}
+
 func (ss *sender) resetAttachSenderRuntime() {
 	ss.runtimeBaseSent = false
 	ss.triedVersion = ""
 	ss.triedModel = ""
 	ss.triedSource = ""
 	ss.triedObservation = ""
+	ss.triedShimMissing = false
 }
 
 func (ss *sender) closeAttachSession() {
@@ -90,6 +95,7 @@ func (ss *sender) maybeSendAttachRuntime(now time.Time) (bool, error) {
 		started := endpoint.FormatTime(snap.Bound.Identity.StartedAt)
 		obs := attachObservation(snap)
 		source := snap.Bound.Source
+		shimMissing := attachShimMissing(snap)
 
 		if !ss.runtimeBaseSent {
 			var msg adapter.Runtime
@@ -126,11 +132,17 @@ func (ss *sender) maybeSendAttachRuntime(now time.Time) (bool, error) {
 				msg.IdentitySource = source
 				attemptedNow["runtime.identity_source"] = source
 			}
+			if ss.rejectedRuntime["runtime.shim_missing"] != strconv.FormatBool(shimMissing) {
+				missing := shimMissing
+				msg.ShimMissing = &missing
+				attemptedNow["runtime.shim_missing"] = strconv.FormatBool(missing)
+			}
 			ss.runtimeBaseSent = true
 			ss.triedVersion = harnessVersion
 			ss.triedModel = model
 			ss.triedObservation = obs
 			ss.triedSource = source
+			ss.triedShimMissing = shimMissing
 			if len(attemptedNow) > 0 {
 				rt = &msg
 				attempted = attemptedNow
@@ -166,6 +178,14 @@ func (ss *sender) maybeSendAttachRuntime(now time.Time) (bool, error) {
 			if source != "" && ss.rejectedRuntime["runtime.identity_source"] != source {
 				msg.IdentitySource = source
 				attemptedNow["runtime.identity_source"] = source
+			}
+		}
+		if shimMissing != ss.triedShimMissing {
+			ss.triedShimMissing = shimMissing
+			if ss.rejectedRuntime["runtime.shim_missing"] != strconv.FormatBool(shimMissing) {
+				missing := shimMissing
+				msg.ShimMissing = &missing
+				attemptedNow["runtime.shim_missing"] = strconv.FormatBool(missing)
 			}
 		}
 		if len(attemptedNow) > 0 {

@@ -272,6 +272,73 @@ func TestM8ExternalHelloValidationAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestM8ExternalLivenessOnlyShimMissingTransitions(t *testing.T) {
+	fixed := time.Date(2027, 1, 16, 12, 0, 0, 0, time.UTC)
+	store := endpoint.NewStore(endpoint.Config{AgentID: "m8-liveness", AdapterTracking: true, Now: func() time.Time { return fixed }})
+	ing, procs := m8ProcMap(t, store)
+	procs[101] = "agent-1"
+	procs[202] = "obs-1"
+	if err := ing.OnAdapterHello(Peer{PID: 202, Generation: 1}, m8ExternalHello(101, "agent-1", 202, "obs-1", "inst-1", 1), fixed); err != nil {
+		t.Fatalf("external hello: %v", err)
+	}
+	shim := true
+	stale := false
+	conflict := false
+	dropped := int64(0)
+	if err := ing.OnAdapterHeartbeat(Peer{PID: 202, Generation: 1}, &Heartbeat{
+		State: "busy", ShimConnected: &shim, EventsStale: &stale, Conflict: &conflict, DroppedEvents: &dropped,
+	}, fixed); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	missing := false
+	if err := ing.OnAdapterRuntime(Peer{PID: 202, Generation: 1}, &Runtime{
+		Observation: "full", IdentitySource: "peer_cred", ShimMissing: &missing,
+	}, fixed); err != nil {
+		t.Fatalf("full runtime: %v", err)
+	}
+	snap := store.Snapshot()
+	if snap.Availability.Effective != endpoint.StateBusy || snap.Observation != "full" ||
+		snap.ShimMissing == nil || *snap.ShimMissing || snap.ObserverState != "attached" {
+		t.Fatalf("full snapshot = %+v", snap)
+	}
+
+	// Shim disconnect: liveness-only reporting must not change liveness.
+	missing = true
+	if err := ing.OnAdapterRuntime(Peer{PID: 202, Generation: 1}, &Runtime{
+		Observation: "liveness_only", IdentitySource: "peer_cred", ShimMissing: &missing,
+	}, fixed); err != nil {
+		t.Fatalf("liveness_only runtime: %v", err)
+	}
+	snap = store.Snapshot()
+	if snap.Availability.Effective != endpoint.StateBusy || snap.Observation != "liveness_only" ||
+		snap.ShimMissing == nil || !*snap.ShimMissing || snap.ObserverState != "shim_silent" ||
+		snap.ObserverConnected == nil || !*snap.ObserverConnected {
+		t.Fatalf("liveness_only snapshot = %+v", snap)
+	}
+	if gone, _ := store.IsGone(); gone {
+		t.Fatal("liveness_only marked the agent gone")
+	}
+
+	// Same-H shim reconnect returns to full with shim_missing false.
+	shim = true
+	if err := ing.OnAdapterHeartbeat(Peer{PID: 202, Generation: 1}, &Heartbeat{
+		State: "busy", ShimConnected: &shim, EventsStale: &stale, Conflict: &conflict, DroppedEvents: &dropped,
+	}, fixed); err != nil {
+		t.Fatalf("reconnect heartbeat: %v", err)
+	}
+	missing = false
+	if err := ing.OnAdapterRuntime(Peer{PID: 202, Generation: 1}, &Runtime{
+		Observation: "full", IdentitySource: "peer_cred", ShimMissing: &missing,
+	}, fixed); err != nil {
+		t.Fatalf("reconnect runtime: %v", err)
+	}
+	snap = store.Snapshot()
+	if snap.Availability.Effective != endpoint.StateBusy || snap.Observation != "full" ||
+		snap.ShimMissing == nil || *snap.ShimMissing || snap.ObserverState != "attached" {
+		t.Fatalf("reconnected snapshot = %+v", snap)
+	}
+}
+
 func TestM8ExternalConflictFencingDuplicateAndElastic(t *testing.T) {
 	fixed := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
 	store := endpoint.NewStore(endpoint.Config{AgentID: "m8-fence", AdapterTracking: true, Now: func() time.Time { return fixed }})

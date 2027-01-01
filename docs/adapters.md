@@ -791,6 +791,83 @@ or service definition; they install only our own service definition and the
 plugin configuration file beside the installed shim. Unix uses a private Unix
 domain socket or loopback TCP on Windows, as described below.
 
+Attach mode requires an endpoint that understands the additive attach members
+in `hello`, `heartbeat` and `runtime`; upgrade the endpoint before switching an
+observer to attach mode. Parent mode output is unchanged and keeps working with
+older endpoints. In attach mode the observer learns the harness identity from
+the shim connection's OS peer credentials (re-verified with the start token)
+and corroborates it against the native supervisor. The observer keeps reporting
+liveness for the bound harness when the shim disconnects: its `runtime` update
+switches to `observation:"liveness_only"` with `shim_missing:true`, and a
+same-H shim reconnect returns it to `observation:"full"` with
+`shim_missing:false`. A bound harness discovered before its first shim
+connection reports the same `liveness_only`/`shim_missing:true` combination
+immediately, without a 120 s delay. The endpoint passes those members through
+the snapshot unchanged; neither changes agent liveness. `liveness_only` is live
+but degraded, and `doctor` refuses it so an operator sees a missing or broken
+shim.
+
+**Operator commands.**
+
+```sh
+# Run an observer in the foreground (supervised by systemd/launchd normally):
+agentstatus adapter hermes attach --agent-id ID \
+    --adapter-socket PATH --runtime-dir DIR \
+    --shim-token-file PATH --harness-ref NAME \
+    [--corroborate required|preferred|off] [--state-dir DIR]
+
+# Render and install our own observer service definition:
+agentstatus adapter hermes install-observer --agent-id ID --service-name NAME \
+    --runtime-dir DIR --adapter-socket PATH \
+    --shim-token-file PATH --harness-ref NAME [--plan] [--force]
+
+# Verify the running observer and endpoint snapshot:
+agentstatus adapter hermes doctor --agent-id ID [--json]
+
+# Migrate from parent mode (idempotent; --plan writes nothing):
+agentstatus adapter hermes migrate --agent-id ID [--plan] [--start-observer]
+```
+
+**Upgrade from parent mode to attach mode.** The shim supports both modes and
+gives the parent-mode environment variables precedence, so upgrading the shim
+does not disturb a running parent-mode deployment.
+
+1. Upgrade the endpoint first. An older endpoint rejects the additive
+   attach-mode members and an observer cannot connect to it.
+2. Upgrade the installed shim in place (`install-shim` or a shim refresh) and
+   write `observer-shim.json`. While the parent environment is still present
+   the shim keeps using parent mode.
+3. Run `migrate --agent-id ID --plan` and then without `--plan` (or run
+   `install-observer` directly). This installs our observer service definition
+   but does not start it, and does not touch the harness definition.
+4. Restore the harness's canonical service definition with the harness's own
+   installer or normal restart path. We never edit or wrap that definition.
+5. Start the observer (`migrate --start-observer`, or start our service), let
+   the unwrapped harness/plugin reconnect through discovery, then run `doctor`.
+   All checks must pass and the endpoint snapshot must show
+   `supervision:"external"`, `observation:"full"` and the observer connected.
+
+Rollback is to stop and remove our observer service definition and, if needed,
+re-apply the parent-mode wrapper by hand; the shim upgrade itself needs no
+revert because it still supports parent mode. The harness service definition
+is never rewritten by `migrate` or `install-observer`. On Linux, user units
+that must run without a login session also need `loginctl enable-linger`; check
+that separately if the harness also runs as a user unit.
+
+**Security and residual risk.** The observer socket, discovery record, state
+file and per-install shim token are owner-only. The 256-bit `shim_token`
+authenticates the shim to the observer only and is never sent to the endpoint;
+the endpoint verifies the bound harness identity independently with the OS
+start-token check before accepting lifecycle transitions. The observer control
+socket and the snapshot's `observation`/`shim_missing` fields are informational
+and never set or preserve liveness. Same-user residual risks (reading the
+discovery record, killing the observer, moving into a user-delegated harness
+cgroup, or spoofing a copied interpreter under `preferred` corroboration) are
+documented in section 2.7 of the
+[M8 attach design](design/M8-attach-design.md) and the same-user section of
+[`docs/threat-model.md`](threat-model.md). On Windows the loopback listener is
+127.0.0.1-only and the transport token rotates at every observer start.
+
 **Windows attach listener and shim transport.** On Windows the listener binds
 `127.0.0.1:0` and publishes a discovery record with
 `"transport":"tcp"`, `"address":"127.0.0.1:<port>"`, and `"token_file"` pointing
@@ -984,7 +1061,12 @@ set to the 64-hex per-install shim token, so the plugin configuration file
 The shim token file and `observer-shim.json` must be owner-only (0600); the
 observer refuses group/world-accessible tokens and records. If the harness
 installer rewrites its own definition, our observer service is unaffected;
-do not add drop-ins, wrappers, or dependencies to the harness unit.
+do not add drop-ins, wrappers, or dependencies to the harness unit. A
+disconnected shim while the harness stays bound reports `liveness_only` and
+`shim_missing:true`, never `gone`; reconnects the same H without a new adapter
+`hello` and restores `full`/`shim_missing:false`. Parent mode remains available
+for one minor release with a deprecation note from `doctor`; remove it in the
+next major release.
 
 See [`adapters/hermes/README.md`](../adapters/hermes/README.md) for the
 install, configuration and limit summary.

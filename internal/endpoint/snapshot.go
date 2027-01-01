@@ -107,6 +107,7 @@ type Snapshot struct {
 	Generation         *int64       `json:"generation,omitempty"`
 	ObserverState      string       `json:"observer_state,omitempty"`
 	ShimConnected      *bool        `json:"shim_connected,omitempty"`
+	ShimMissing        *bool        `json:"shim_missing,omitempty"`
 	DroppedEvents      *int64       `json:"dropped_events,omitempty"`
 	HarnessRestarts    *int64       `json:"harness_restarts,omitempty"`
 	Observer           *Observer    `json:"observer,omitempty"`

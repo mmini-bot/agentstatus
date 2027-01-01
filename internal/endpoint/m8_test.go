@@ -14,7 +14,8 @@ func TestM8ExternalSnapshotFieldLevelGating(t *testing.T) {
 	shim := true
 	dropped := int64(2)
 	store.UpdateExternalHeartbeat(&shim, &dropped, false, false, fixed)
-	store.UpdateExternalRuntime("full", "peer_cred", nil, fixed)
+	missing := false
+	store.UpdateExternalRuntime("full", "peer_cred", &missing, fixed)
 	store.ObserverHello("obs-1", "inst-1", fixed)
 	gen := int64(3)
 	pid := 123
@@ -23,12 +24,12 @@ func TestM8ExternalSnapshotFieldLevelGating(t *testing.T) {
 	newTopLevel := []string{
 		"supervision", "observation", "identity_source", "observer_connected",
 		"observer_last_seen_at", "generation", "observer_state", "shim_connected",
-		"dropped_events", "harness_restarts", "observer",
+		"shim_missing", "dropped_events", "harness_restarts", "observer",
 	}
 	newPaths := []string{
 		"supervision", "observation", "identity_source", "observer_connected",
 		"observer_last_seen_at", "generation", "observer_state", "shim_connected",
-		"dropped_events", "harness_restarts", "observer", "observer.id",
+		"shim_missing", "dropped_events", "harness_restarts", "observer", "observer.id",
 		"observer.instance", "observer.generation", "observer.pid",
 		"observer.shim_connected", "observer.last_control_at",
 	}
@@ -75,7 +76,7 @@ func TestM8ExternalSnapshotFieldLevelGating(t *testing.T) {
 	if snap.Supervision != "" || snap.Observation != "" || snap.IdentitySource != "" ||
 		snap.ObserverConnected != nil || snap.ObserverLastSeenAt != "" ||
 		snap.Generation != nil || snap.ObserverState != "" ||
-		snap.ShimConnected != nil || snap.DroppedEvents != nil ||
+		snap.ShimConnected != nil || snap.ShimMissing != nil || snap.DroppedEvents != nil ||
 		snap.HarnessRestarts != nil || snap.Observer != nil {
 		t.Fatalf("cleared snapshot retained attach state: %+v", snap)
 	}

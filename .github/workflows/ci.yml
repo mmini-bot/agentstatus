@@ -113,6 +113,46 @@ jobs:
         working-directory: adapters/hermes/shim
         run: python3 -I -m unittest -v
 
+  attach-integration:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      GOFLAGS: "-mod=vendor"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Run Unix attach fault-injection integration tests
+        run: go test -count=1 -v -timeout=120s ./internal/adapters/hermes -run '^TestAttachFaultUnix'
+
+  attach-darwin:
+    runs-on: macos-latest
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: "off"
+      GOFLAGS: "-mod=vendor"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Run adapter attach tests (darwin peer-credential path)
+        run: >-
+          go test -count=1 -v -timeout=180s ./internal/adapters/hermes
+          -run 'Test(Attach|Observer|Discovery|EnsurePrivateDir|Verification|CoreToken|SourceUpgrade|BindReplacement|PersistenceFailure|CountersReset|ShimToken|RestoredLastIdentity|OldShim|RunAttach|GoldenRendered|InstallObserver|Migrate|Darwin|Doctor|Systemd|Parse|Cgroup|IsDescendant|Launchd|ValidateAttachTCP|TCP|StrictPreM8)'
+
   fuzz:
     runs-on: ubuntu-latest
     env:

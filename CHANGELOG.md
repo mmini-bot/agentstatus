@@ -31,6 +31,23 @@ changes require a new schema version (see `docs/schema-v1.md` and
     frame/handshake timeout/zombie rejections, exit-after-drain interleaving,
     old-connection disconnect fencing, parent-sender fixture.
 
+- Attach-mode slice 4b (fault-injection integration tests and liveness-only reporting):
+  - observation "liveness_only" with shim_missing reporting while the bound
+    harness still verifies live (returns to "full" on same-H reconnect); the
+    endpoint stores and surfaces it without deriving liveness; fixes a monitor
+    race that could mark an externally supervised agent unobserved before grace;
+  - Unix integration and fault-injection tests with real processes: harness
+    SIGKILL (poll exit_observed), observer SIGKILL grace expiry and same-H
+    restart, harness death during grace, all six start orders, shim reconnect
+    without re-hello, service-file rewrite, forged hellos, injected PID reuse,
+    SIGSTOP/SIGCONT, plugin removal/reinstall, full-event-channel teardown;
+  - CI: attach-integration job (ubuntu-latest), attach-darwin job
+    (macos-latest running the adapter attach suite);
+  - docs: adapters.md parent-to-attach upgrade, operator commands,
+    liveness-only semantics and rollback; README attach section; design
+    slice-status note closing M8.
+- Review: cage Codex rounds 1-4, final PASS.
+
 - Attach-mode slice 4a (Windows support):
   - Windows attach listener: loopback TCP 127.0.0.1:0 with a per-run token
     file under the protected owner-only DACL, transport "tcp" discovery

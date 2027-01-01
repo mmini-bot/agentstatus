@@ -783,6 +783,115 @@ func TestAttachSourceUpgradeSenderDoesNotRehello(t *testing.T) {
 	}
 }
 
+func TestAttachSenderReportsLivenessOnlyShimMissingTransitions(t *testing.T) {
+	ep := startAttEndpoint(t)
+	defer ep.close()
+	now := time.Unix(11500, 0)
+	r := newFakeReader()
+	r.set(45, "tok-45", true)
+	core, _ := newTestCore(t, r, &now)
+	id := AttachIdentity{PID: 45, StartToken: "tok-45", StartedAt: now}
+	if out, _, _ := core.admitShimConnection(id, "peer_cred", 1, "sess-1", now, nil, nil); out != bindNew {
+		t.Fatalf("bind = %v", out)
+	}
+	_, stop := startTestAttachSender(t, ep.path, core, now)
+	defer stop()
+
+	hasRuntime := func(wantObs string, wantMissing bool) bool {
+		for _, m := range ep.snapshot() {
+			if m["type"] != "runtime" {
+				continue
+			}
+			if m["observation"] == wantObs && m["shim_missing"] == wantMissing {
+				return true
+			}
+		}
+		return false
+	}
+	waitForAtt(t, 3*time.Second, "full runtime with shim_missing false", func() bool {
+		return hasRuntime("full", false)
+	})
+
+	// Shim disconnect while the bound harness stays live.
+	if !core.disconnectShim(1, id, nil) {
+		t.Fatal("active shim disconnect not detected")
+	}
+	core.notifyChange()
+	waitForAtt(t, 3*time.Second, "liveness_only runtime with shim_missing true", func() bool {
+		return hasRuntime("liveness_only", true)
+	})
+
+	// Same-H shim reconnect returns to full without a new adapter hello.
+	if out, _, _ := core.admitShimConnection(id, "peer_cred", 2, "sess-2", now, nil, nil); out != bindReconnect {
+		t.Fatalf("same-H reconnect = %v", out)
+	}
+	core.notifyChange()
+	waitForAtt(t, 3*time.Second, "reconnected full runtime with shim_missing false", func() bool {
+		count := 0
+		for _, m := range ep.snapshot() {
+			if m["type"] == "runtime" && m["observation"] == "full" && m["shim_missing"] == false {
+				count++
+			}
+		}
+		return count >= 2
+	})
+	time.Sleep(120 * time.Millisecond)
+	hellos := 0
+	for _, m := range ep.snapshot() {
+		if m["type"] == "hello" {
+			hellos++
+		}
+	}
+	if hellos != 1 {
+		t.Fatalf("same-H shim reconnect sent %d adapter hellos, want 1", hellos)
+	}
+}
+
+func TestAttachSenderInitialSupervisorBoundReportsMissingShim(t *testing.T) {
+	ep := startAttEndpoint(t)
+	defer ep.close()
+	now := time.Unix(11600, 0)
+	r := newFakeReader()
+	r.set(46, "tok-46", true)
+	core, _ := newTestCore(t, r, &now)
+	id := AttachIdentity{PID: 46, StartToken: "tok-46", StartedAt: now}
+	if out := core.bindSupervisor(id); out != bindNew {
+		t.Fatalf("supervisor bind = %v", out)
+	}
+	_, stop := startTestAttachSender(t, ep.path, core, now)
+	defer stop()
+
+	// A bound harness discovered before its first shim connection reports
+	// liveness_only with shim_missing:true immediately.
+	waitForAtt(t, 3*time.Second, "initial liveness_only shim_missing runtime", func() bool {
+		for _, m := range ep.snapshot() {
+			if m["type"] == "runtime" && m["observation"] == "liveness_only" && m["shim_missing"] == true {
+				return true
+			}
+		}
+		return false
+	})
+	for _, m := range ep.snapshot() {
+		if m["type"] == "runtime" && m["observation"] == "full" {
+			t.Fatalf("supervisor-only binding reported full runtime: %v", m)
+		}
+	}
+
+	// The first shim connection clears the flag and moves to full.
+	if out, _, _ := core.admitShimConnection(id, "peer_cred", 1, "sess-1", now, nil, nil); out != bindUpgrade {
+		t.Fatalf("first shim connection for supervisor-bound identity = %v", out)
+	}
+	core.notifyChange()
+	waitForAtt(t, 3*time.Second, "full runtime after first shim connection", func() bool {
+		for _, m := range ep.snapshot() {
+			if m["type"] == "runtime" && m["observation"] == "full" && m["shim_missing"] == false {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func TestAttachSenderAdvertisesProgressAfterSameHShimReconnect(t *testing.T) {
 	ep := startAttEndpoint(t)
 	defer ep.close()

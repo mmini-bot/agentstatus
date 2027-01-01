@@ -503,6 +503,7 @@ type Store struct {
 	hasGeneration       bool
 	observerState       string
 	shimConnected       *bool
+	shimMissing         *bool
 	droppedEvents       *int64
 	harnessRestarts     int64
 	observerControl     *Observer
@@ -512,6 +513,14 @@ type Store struct {
 	observerGraceUntil time.Time
 	observerReverifyAt time.Time
 	externalExitSeen   bool
+
+	// Monotonic transition counters and the last observer-down entry record.
+	// They let callers observe transitions that happened between snapshots.
+	goneTransitions           uint64
+	observerDownTransitions   uint64
+	lastObserverDownAt        time.Time
+	lastObserverDownEffective string
+	lastObserverDownState     string
 }
 
 // NewStore creates a store with M1 defaults for zero duration fields.
@@ -1623,6 +1632,7 @@ func (s *Store) resetForReattachLocked(pid int, start string, at time.Time) {
 	s.hasGeneration = false
 	s.observerState = ""
 	s.shimConnected = nil
+	s.shimMissing = nil
 	s.droppedEvents = nil
 	s.observerControl = nil
 	s.observerDown = false
@@ -1652,6 +1662,7 @@ func (s *Store) markGoneLocked(at time.Time, exitCode *int, signal *int) {
 	}
 	if !s.gone {
 		s.gone = true
+		s.goneTransitions++
 		s.goneAt = at
 		s.observerDown = false
 		if s.externalSupervision || s.hasObserverConn {
@@ -1821,6 +1832,10 @@ func (s *Store) snapshotLocked(now time.Time) Snapshot {
 		if s.shimConnected != nil {
 			v := *s.shimConnected
 			snap.ShimConnected = &v
+		}
+		if s.shimMissing != nil {
+			v := *s.shimMissing
+			snap.ShimMissing = &v
 		}
 		if s.droppedEvents != nil {
 			v := *s.droppedEvents

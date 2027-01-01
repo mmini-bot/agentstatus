@@ -234,9 +234,9 @@ The adapter session to the endpoint runs as a sub-machine: DISCONNECTED -> CONNE
 | Situation | Behaviour | What the endpoint shows |
 |---|---|---|
 | Observer up, harness not started yet | SEEKING, no hello. Supervisor polled every 2 s. | Agent unknown or never-attached (existing behaviour) |
-| Harness up, before the first shim event (plugin still loading) | Supervisor identity -> hello with `identity_source:"supervisor"`, `observation:"liveness_only"` | Live. Additive `observation` member says liveness only |
+| Harness up, before the first shim event (plugin still loading) | Supervisor identity -> hello with `identity_source:"supervisor"`, `observation:"liveness_only"`, `shim_missing:true` | Live. Additive `observation` member says liveness only; missing shim is visible immediately |
 | Shim connects | Same H -> runtime `observation:"full"`, `identity_source:"peer_cred"`. Events flow | Live, full |
-| Shim never connects (plugin dropped by upgrade) | Stays liveness_only. After 120 s, one `runtime` with `shim_missing:true`. `sidecar doctor` reports it | Live, degraded, visible |
+| Shim never connects (plugin dropped by upgrade) | Stays liveness_only with `shim_missing:true` from the first bound `runtime`; there is no 120 s delay. `sidecar doctor` reports it | Live, degraded, visible |
 | Harness crashes or restarts | Exit detected -> final runtime `exit_observed` -> session closed -> SEEKING -> new H -> new hello (elastic) | Briefly gone, then re-attached with new identity |
 | Harness upgrade (installer rewrites its own definition) | Our definition is untouched. Same as a restart. If the plugin survives, the shim reconnects through discovery | Same as restart |
 | Observer down, harness up | Shim reconnect loop, events dropped in the shim queue (bounded). The endpoint gets adapter EOF | With attach support (2.6.3): last state kept while pinned H verifies live, `observer_connected:false`. Old endpoint: gone until the observer is back |
@@ -470,7 +470,7 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 - Endpoint restart: the latest state is replayed.
 - Start order permutations (observer, harness, endpoint): all 6 orders converge.
 - **Installer rewrite:** in a VM with the real harness, run its service installer and its auto-update path. Assert our definition is byte-identical afterwards and observation resumes.
-- **Plugin removed:** delete the plugin, restart the harness. Expect `liveness_only` plus `shim_missing` after 120 s, never gone.
+- **Plugin removed:** delete the plugin, restart the harness. Expect `liveness_only` plus `shim_missing:true` immediately (the same predicate as any bound harness with no connected shim), never gone.
 - **PID reuse:**
   - Linux: in an `unshare -pf --mount-proc` namespace, write `ns_last_pid` to force reuse (root in CI only);
   - everywhere else: an injected token function.
@@ -642,3 +642,45 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 - Day 3: Windows (TCP + token, GetExtendedTcpTable, Toolhelp, WaitForSingleObject, task XML).
 - Day 4: shim changes, installers, migrate and doctor.
 - Day 5: CI matrix, failure-injection suite, docs.
+
+---
+
+## 9. Slice status
+
+Slices 1 through 4a (Unix observer, endpoint attach additions and grace,
+owner-only control socket, operator tooling, and Windows attach transport)
+are merged. Slice 4b closes M8 with:
+
+- liveness-only reporting on shim disconnect: the observer's runtime update
+  reports `observation:"liveness_only"` with `shim_missing:true` while the
+  bound harness verifies live, and returns to `observation:"full"` with
+  `shim_missing:false` on a same-H shim reconnect; the endpoint passes both
+  optional members through the snapshot unchanged and never derives liveness
+  from them;
+- deterministic Unix real-process integration and fault-injection tests
+  (re-executed fake harness/shim plus a real observer process) covering
+  harness SIGKILL/`exit_observed` via poll, observer SIGKILL with endpoint
+  grace expiry and same-H restart within grace, all six observer/harness/
+  endpoint start-order permutations, same-H shim reconnect without a new
+  hello, harness service-definition rewrite, forged shim hellos, injected
+  PID-reuse token change, SIGSTOP/SIGCONT, and shim disconnect/reconnect on
+  an already-bound harness (simulated plugin removal). A fresh harness
+  started without the plugin is not exercised end-to-end by this suite;
+  supervisor-only binding and the immediate `shim_missing:true` runtime are
+  covered by the attach core/sender unit tests;
+- sender unit tests for both `shim_missing` cases: a bound harness without
+  its shim on initial supervisor discovery reports `liveness_only` with
+  `shim_missing:true` immediately, and a shim disconnect reports the same
+  before a same-H reconnect restores `full` with `shim_missing:false`;
+- CI jobs running the Unix attach fault-injection suite on `ubuntu-latest`
+  and the adapter attach suite (darwin peer-credential path) on
+  `macos-latest`, leaving the existing jobs and the Windows job scope
+  unchanged;
+- documentation wrap-up in `docs/adapters.md` (parent-to-attach upgrade,
+  operator commands, liveness-only semantics, threat-model pointers), a short
+  attach-mode section in `README.md`, and this status note.
+
+Out of scope for this slice, and for closing M8 as scoped: Windows runtime
+fault-injection tests, release tagging, protocol members beyond
+`observation`/`shim_missing`, and any edit to harness files. Parent mode
+remains supported (Q10) for one minor release.

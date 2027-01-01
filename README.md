@@ -489,6 +489,28 @@ loudly if the verified hook surface is missing. The shim never sends
 in part 10 of [`docs/adapters.md`](docs/adapters.md), and the verified surface
 in [`adapters/hermes/SURFACE.md`](adapters/hermes/SURFACE.md).
 
+### Hermes attach mode (M8)
+
+Attach mode runs the Hermes sidecar as its own observer service next to the
+harness instead of as its parent, so the harness installer can rewrite its own
+service definition without breaking observation. Install/upgrade the endpoint
+first (attach-mode members are additive and rejected by older endpoints), then
+use `agentstatus adapter hermes migrate --agent-id ID` (idempotent, `--plan`
+writes nothing) to write `observer-shim.json` and render our own observer
+service definition; the harness definition is never edited. The observer
+publishes an owner-only discovery record and a per-install shim token, verifies
+the harness through OS peer credentials plus start-token checks, and is checked
+with `agentstatus adapter hermes doctor --agent-id ID`. If the shim disconnects
+while the harness stays bound, the snapshot reports `observation:"liveness_only"`
+with `shim_missing:true` and remains live; a same-H shim reconnect returns to
+`observation:"full"` with `shim_missing:false`. The same missing-shim flags
+are reported immediately when a bound harness is seen before its first shim
+connection. See
+[`docs/adapters.md`](docs/adapters.md#107-attach-mode-observer-operations) for
+the operator commands and upgrade/rollback steps, and
+[`docs/design/M8-attach-design.md`](docs/design/M8-attach-design.md) for the
+design and threat model.
+
 ### Runtime directory layout
 
 The default runtime directory is `$XDG_RUNTIME_DIR/agentstatus` on Linux,

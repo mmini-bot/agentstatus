@@ -66,7 +66,7 @@ func (s *Store) clearExternalStateLocked(resetRestarts bool) bool {
 	changed := s.externalSupervision || s.observation != "" || s.identitySource != "" ||
 		s.observerConnected || s.hasObserverConn || !s.observerLastSeenAt.IsZero() ||
 		s.generation != 0 || s.hasGeneration || s.observerState != "" ||
-		s.shimConnected != nil || s.droppedEvents != nil || s.observerControl != nil ||
+		s.shimConnected != nil || s.shimMissing != nil || s.droppedEvents != nil || s.observerControl != nil ||
 		s.observerDown || !s.observerDownAt.IsZero() || !s.observerGraceUntil.IsZero() ||
 		!s.observerReverifyAt.IsZero() || s.externalExitSeen || (resetRestarts && s.harnessRestarts != 0)
 	s.externalSupervision = false
@@ -79,6 +79,7 @@ func (s *Store) clearExternalStateLocked(resetRestarts bool) bool {
 	s.hasGeneration = false
 	s.observerState = ""
 	s.shimConnected = nil
+	s.shimMissing = nil
 	s.droppedEvents = nil
 	s.observerControl = nil
 	s.observerDown = false
@@ -86,6 +87,10 @@ func (s *Store) clearExternalStateLocked(resetRestarts bool) bool {
 	s.observerGraceUntil = time.Time{}
 	s.observerReverifyAt = time.Time{}
 	s.externalExitSeen = false
+	s.observerDownTransitions = 0
+	s.lastObserverDownAt = time.Time{}
+	s.lastObserverDownEffective = ""
+	s.lastObserverDownState = ""
 	if resetRestarts {
 		s.harnessRestarts = 0
 	}
@@ -125,6 +130,7 @@ func (s *Store) SetExternalHello(identitySource string, generation int64, at tim
 		s.observation = ""
 		s.identitySource = ""
 		s.shimConnected = nil
+		s.shimMissing = nil
 		s.droppedEvents = nil
 	}
 	s.externalSupervision = true
@@ -271,9 +277,18 @@ func (s *Store) UpdateExternalRuntime(observation, identitySource string, shimMi
 		s.identitySource = identitySource
 		changed = true
 	}
-	if shimMissing != nil && *shimMissing {
-		if s.observerState != "conflict" && s.observerState != "shim_silent" {
-			s.observerState = "shim_silent"
+	if shimMissing != nil {
+		if s.shimMissing == nil || *s.shimMissing != *shimMissing {
+			s.shimMissing = cloneBoolPtr(shimMissing)
+			changed = true
+		}
+		if *shimMissing {
+			if s.observerState != "conflict" && s.observerState != "shim_silent" {
+				s.observerState = "shim_silent"
+				changed = true
+			}
+		} else if s.observerState == "shim_silent" {
+			s.observerState = "attached"
 			changed = true
 		}
 	}
@@ -332,13 +347,49 @@ func (s *Store) EnterExternalObserverGrace(at time.Time, grace time.Duration) {
 	_ = s.refreshLocked(at)
 	s.adapterAlive = false
 	s.observerDown = true
+	s.observerDownTransitions++
 	s.observerDownAt = at
 	s.observerGraceUntil = at.Add(grace)
 	s.observerReverifyAt = at.Add(ObserverReverifyInterval)
 	s.observerConnected = false
 	s.hasObserverConn = true
 	s.observerState = "waiting"
+	s.lastObserverDownAt = at
+	s.lastObserverDownEffective = s.avail.Effective
+	s.lastObserverDownState = s.observerState
 	s.bumpVersionLocked()
+}
+
+// GoneTransitions returns the monotonic count of transitions into gone. It
+// never decreases, so a caller can detect a transient gone that was followed
+// by re-attachment before the next snapshot.
+func (s *Store) GoneTransitions() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.goneTransitions
+}
+
+// ObserverDownTransition records the most recent entry into external
+// observer-down grace.
+type ObserverDownTransition struct {
+	Count         uint64
+	At            time.Time
+	Effective     string
+	ObserverState string
+}
+
+// LastObserverDownTransition returns the latest observer-down grace entry.
+// Count is zero when grace has never been entered. The transition is recorded
+// synchronously on entry, so it remains observable after grace has expired.
+func (s *Store) LastObserverDownTransition() ObserverDownTransition {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ObserverDownTransition{
+		Count:         s.observerDownTransitions,
+		At:            s.lastObserverDownAt,
+		Effective:     s.lastObserverDownEffective,
+		ObserverState: s.lastObserverDownState,
+	}
 }
 
 // InExternalObserverGrace reports whether the store is holding state during

@@ -46,6 +46,7 @@ var fieldLevels = map[string]fieldSpec{
 	"generation":               {level: policy.LevelProgress, volatile: volatility(false)},
 	"observer_state":           {level: policy.LevelProgress, volatile: volatility(false)},
 	"shim_connected":           {level: policy.LevelProgress, volatile: volatility(false)},
+	"shim_missing":             {level: policy.LevelProgress, volatile: volatility(false)},
 	"dropped_events":           {level: policy.LevelProgress, volatile: volatility(false)},
 	"harness_restarts":         {level: policy.LevelProgress, volatile: volatility(false)},
 	"observer":                 {level: policy.LevelProgress, volatile: volatility(false)},

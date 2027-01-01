@@ -32,6 +32,7 @@ type sender struct {
 	triedModel       string
 	triedSource      string
 	triedObservation string
+	triedShimMissing bool
 	rejectedRuntime  map[string]string
 
 	attachPinned    AttachIdentity

@@ -645,7 +645,11 @@ func (e *Endpoint) checkProcess(now time.Time) {
 		obs, observedStart := check(pid, start)
 		e.store.ObserveProcessForIdentity(pid, start, obs, observedStart, now)
 	}
-	if e.store.AdapterConnected() {
+	if e.store.AdapterConnected() && !e.store.ExternalSupervision() {
+		// External supervision enters observer-down grace from the adapter
+		// connection's EOF handler so the last published state is frozen before
+		// adapterAlive is cleared. Marking it disconnected here would recompute
+		// availability as unobserved and lose that state.
 		adapterPID := e.store.AdapterPID()
 		if adapterPID > 0 && !adapter.PIDAlive(adapterPID) {
 			e.store.SetAdapterDisconnected(now)
