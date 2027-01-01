@@ -1,0 +1,42 @@
+ARCH-564-v1.1.0-026ac58 tests and CI evidence
+
+Code head: 026ac58a4a0f8604d2177d19a83f15d12c451a51
+Base (v1.0.4): 066e77ca5bb5218c0d8c59e3d4577487e72e811f
+Round 2 head: fabc7cdb51d01c25273e927ee3e2f34800a78ebc (APPROVE)
+Release commit in ancestry: 65b02f1359bf864648b4a7436430c0c67336a40f
+
+Local runs on the head
+- macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor GOPROXY=off:
+  gofmt -l cmd internal adapters: empty
+  go vet ./...: clean
+  go test -count=1 ./...: all packages pass
+- Linux staging (implementation tree), Go 1.26.12, vendor offline:
+  gofmt -l .: empty; go vet ./...: clean
+  go test -count=1 ./internal/adapters/hermes: pass (about 49 s)
+  GOOS=windows go vet ./...: clean (build clean earlier in the same slice)
+- darwin CI reproduction before the fix: attach-darwin job on the release
+  commit 65b02f1 failed once in
+  TestAttachFaultUnixObserverKillAndRestart/restart within grace continues
+  same H (3.25 s timeout; endpoint rejected hello.agent_started_at). The
+  new integration test uses a -5 s observer clock move on restart, so the
+  mismatch is deterministic rather than second-boundary dependent.
+
+GitHub Actions run 53108536147 (push of 026ac58), all jobs success:
+  test (ubuntu)            1m35s total run
+  race (ubuntu)            51s
+  fuzz                     26s
+  shim-python              16s
+  windows                  50s
+  attach-integration       30s
+  attach-darwin            41s
+  fuzz-mutation            skipped by design on normal pushes
+
+Delta review history (automated, read-only, two rounds):
+  round 1: legacy backfill (High), malformed persisted timestamps treated as
+           absent (Medium), doc overclaim (Medium)
+  round 2: all three fixed; PASS
+
+Known deliberate limits carried forward:
+- Attach mode requires an endpoint from 1.1.0 or later.
+- The windows CI job is scoped to the Windows attach surface and socketauth.
+- No cluster node runs attach mode yet; the pilot follows this release.
