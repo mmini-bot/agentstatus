@@ -1,0 +1,53 @@
+ARCH-564-v1.1.0-fabc7cd tests and CI evidence
+
+Code head: fabc7cdb51d01c25273e927ee3e2f34800a78ebc
+Base (v1.0.4): 066e77ca5bb5218c0d8c59e3d4577487e72e811f
+Round 1 head: 00d8c71920edf8c67881b46e0d421b6b34d3e842
+
+Local runs on the head
+- macOS arm64, Go 1.26.0, GOFLAGS=-mod=vendor GOPROXY=off:
+  gofmt -l cmd internal adapters: empty
+  go vet ./...: clean
+  go test -count=1 ./...: all packages pass
+  targeted: go test -count=1 -run 'TestWindowsSupervisorReader|TestAttachSupervisor'
+    ./internal/adapters/hermes: pass
+- Linux staging (implementation tree), Go 1.26.12, vendor offline:
+  gofmt -l .: empty; go vet ./...: clean
+  go test -count=1 ./internal/adapters/hermes: pass (about 48 s)
+  go test -race -count=1 ./internal/adapters/hermes: pass (about 100 s;
+  one earlier race run under load hit TestAttachFaultUnixObserverKillAndRestart
+  once and passed three isolated runs and a whole-package rerun)
+  GOOS=windows go vet ./... and GOOS=windows go build ./...: clean
+- Real Windows host (Go 1.26.12, elevated account), head tree:
+  go test -count=1 ./internal/adapters/hermes -run TestWindowsSupervisorReader -v:
+  TestWindowsSupervisorReaderDiscoverySeam, ...FailsClosedOnUnreadableCandidate,
+  ...SystemProcessExclusions (4 subtests): all PASS (the first CI run on
+  96aaede failed the first two because the fake pids do not exist on a real
+  Windows host; fabc7cd injects the session seam for those fixtures)
+
+GitHub Actions run 53104870774 (push of fabc7cd), all jobs success:
+  test (ubuntu)            1m35s
+  race (ubuntu)            58s
+  fuzz                     24s
+  shim-python              15s
+  windows                  1m09s
+  attach-integration       39s
+  attach-darwin            40s
+  fuzz-mutation            skipped by design on normal pushes
+
+Previous run on 96aaede (run 53104559939) failed only the windows job on the
+two fixtures above; all other jobs passed.
+
+Delta review history (automated, read-only, three rounds):
+  round 1: production wiring accepted; raised Windows unreadable candidates,
+           PID reuse before verification plus a design overclaim, capability
+           negotiation on in-session upgrade, stale-scan generation guard,
+           doc prerequisites
+  round 2: four fixed; raised sentinel-only matching and system-process
+           exclusions
+  round 3: PASS
+
+Known deliberate limits carried from round 1:
+- Attach mode requires an endpoint from 1.1.0 or later.
+- The windows CI job is scoped to the Windows attach surface and socketauth.
+- No cluster node runs attach mode yet; the pilot follows this release.
