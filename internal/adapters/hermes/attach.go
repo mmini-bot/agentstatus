@@ -454,6 +454,18 @@ func RunAttach(ctx context.Context, cfg AttachConfig) error {
 		return fmt.Errorf("hermes attach: writing discovery record: %w", err)
 	}
 
+	// Run the initial supervisor discovery pass before serving shim
+	// connections. On an observer restart with a surviving supervisor-bound
+	// wrapper P, this rebinds P (restoring any persisted accepted descendant)
+	// before a reconnecting descendant shim Q is admitted. Q then takes the
+	// accepted-descendant path on P instead of binding itself as the reported
+	// identity. When no supervisor identity is found, or corroboration is off,
+	// acceptLoop still starts afterwards and unbound shim admission works as
+	// before.
+	if rt.supervisorDiscoveryEnabled() {
+		rt.supervisorScanOnce()
+	}
+
 	rt.wg.Add(1)
 	go func() {
 		defer rt.wg.Done()

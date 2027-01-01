@@ -14,7 +14,14 @@ changes require a new schema version (see `docs/schema-v1.md` and
   parent-pid descendant Q of P, keep the bound P identity unchanged, attach the
   shim, upgrade the reported identity source to `peer_cred` with full
   observation, and do not re-hello or bump the generation. Unrelated live pids
-  remain conflicts and failed required corroboration is still rejected.
+  remain conflicts and failed required corroboration is still rejected. The
+  initial supervisor discovery pass now runs before shim connections are
+  served, so an observer restart rebinds the surviving wrapper P before a
+  reconnecting descendant Q is admitted; Q attaches to P instead of becoming
+  the reported identity (and corroboration-off unbound admission is unchanged).
+  The accepted descendant pid and start token are persisted with the bound
+  identity, restored only on a same-wrapper rebind, and cleared on exit or
+  replacement, so a sibling descendant is rejected as a conflict after restart.
 - Fix `doctor` endpoint_snapshot on roster-backed endpoints on Unix: the local
   status socket serves the non-sensitive snapshot (sensitive block cleared) to
   same-user peers when socket token auth is disabled, while cross-user peers,

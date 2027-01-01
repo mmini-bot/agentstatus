@@ -91,7 +91,7 @@ A also leaves B open for later. The shim transport is "line-delimited JSON over 
                                                endpoint (MCP)
 ```
 
-- **Observer**: the `sidecar` binary run as `sidecar attach`. One per agent id. Holds an exclusive lock, keeps a small owner-only state file (stable observer id, generation counter, last verified identity including the persisted `started_at` already reported in hello) and increments its in-memory `generation` on every identity change.
+- **Observer**: the `sidecar` binary run as `sidecar attach`. One per agent id. Holds an exclusive lock, keeps a small owner-only state file (stable observer id, generation counter, last verified identity including the persisted `started_at` already reported in hello, and any accepted descendant pid and start token for a supervisor-bound wrapper) and increments its in-memory `generation` on every identity change.
 - **Shim**: the existing Python plugin, with discovery, a per-install shim token and a `shim_hello` line added.
 - **Endpoint**: unchanged in its existing modes. It gains one optional attach-aware behaviour (section 2.6.3) and an optional owner-only observer control socket (section 2.6.4) whose state never changes agent liveness.
 
@@ -203,7 +203,7 @@ Nothing new is invented here.
 - launchd: `launchctl list <label>`, parse `"PID" = N;`.
 - Windows: `CreateToolhelp32Snapshot` and `Process32First/Next` (all in `syscall`). Collect processes whose image matches `--harness-image` and whose owner is confirmed to be the current user. Confirmed exclusions are different-user owners, non-matching images, and processes that cannot be a harness in a user session: PID 0/4, session 0 processes, and processes owned by SYSTEM, LOCAL SERVICE or NETWORK SERVICE. For remaining same-session candidates, an unreadable owner or image that could still match is unresolved and fails the scan closed. Accept only if there is **exactly one** confirmed match and no unresolved candidate. Otherwise there is no supervisor identity on Windows.
 
-Scanned immediately on observer start and every 2 s while unbound (only when `--harness-ref` is set and `--corroborate` is `required` or `preferred`). The scan stops while an identity is bound; the bound identity is re-verified on every poll tick instead. Before binding, the start token is read twice (`T0 == T1`) and the process must verify live. Unreadable or ambiguous supervisor state fails closed and no identity is bound.
+Scanned immediately on observer start, before shim connections are served, and every 2 s while unbound (only when `--harness-ref` is set and `--corroborate` is `required` or `preferred`). Starting the scan first means an observer restart rebinds the surviving supervisor wrapper before a reconnecting descendant shim can be admitted as the reported identity; if the scan finds nothing, unbound shim admission proceeds normally. The scan stops while an identity is bound; the bound identity is re-verified on every poll tick instead. Before binding, the start token is read twice (`T0 == T1`) and the process must verify live. Unreadable or ambiguous supervisor state fails closed and no identity is bound.
 
 **Binding rules**
 - Unbound + verified H -> bind and open an adapter session (hello with H).
@@ -221,7 +221,7 @@ Scanned immediately on observer start and every 2 s while unbound (only when `--
   its own bind time.
 - Bound to H, new shim connection with the same H -> attach the shim to the existing session. No new hello and no flap. This is the **shim reconnect** case.
 - Bound to H, a different verified H' arrives, and H still verifies live -> **conflict**: two harness instances. Keep H, reject H' (the shim gets `{"type":"shim_reject","reason":"conflict"}`), log it, and set `conflict:true` in the next heartbeat. The supervisor decides which instance is real. If the supervisor pid equals H', switch to H'. Every identity change (new bind, exit, replacement) increments the observer `generation`; a same-H reconnect or source upgrade keeps it unchanged.
-- Bound to H discovered from the supervisor (`identity_source:"supervisor"`), and a verified same-user shim connects as a bounded parent-pid descendant Q of the bound pid P (P != Q) -> keep the bound identity P unchanged (pid, start token, started_at), attach the shim to that binding, and upgrade the reported source to `peer_cred` with `observation:"full"` and `shim_missing:false`. There is no new hello and no generation bump because the bound identity did not change. A live unrelated pid is still a conflict, and a shim failing required corroboration is still rejected.
+- Bound to H discovered from the supervisor (`identity_source:"supervisor"`), and a verified same-user shim connects as a bounded parent-pid descendant Q of the bound pid P (P != Q) -> keep the bound identity P unchanged (pid, start token, started_at), attach the shim to that binding, persist Q's pid and start token with the bound identity, and upgrade the reported source to `peer_cred` with `observation:"full"` and `shim_missing:false`. There is no new hello and no generation bump because the bound identity did not change. After a restart that rebinds P, only the persisted Q pid and start token is accepted as the descendant; a sibling descendant is a conflict. The persisted descendant is cleared when P exits or the binding is replaced. A live unrelated pid is still a conflict, and a shim failing required corroboration is still rejected.
 - Bound to H, and H fails verification (exit event, or the token changed, meaning **PID reuse**) -> H is dead. Send a final `runtime` with `exit_observed`, close the adapter session, and go back to unbound. A process that later sits on the same pid with a different token is a new identity. It is bound only after passing the full procedure.
 - An upgrade from source 2 to source 1 (or to the Windows `token` source) for the same H, including a verified descendant shim attached to a supervisor-discovered wrapper pid, is an in-session `runtime` update (`identity_source` changes). There is no re-hello and no generation bump because the bound identity did not change.
 
@@ -253,7 +253,7 @@ The adapter session to the endpoint runs as a sub-machine: DISCONNECTED -> CONNE
 | Harness crashes or restarts | Exit detected -> final runtime `exit_observed` -> session closed -> SEEKING -> new H -> new hello (elastic) | Briefly gone, then re-attached with new identity |
 | Harness upgrade (installer rewrites its own definition) | Our definition is untouched. Same as a restart. If the plugin survives, the shim reconnects through discovery | Same as restart |
 | Observer down, harness up | Shim reconnect loop, events dropped in the shim queue (bounded). The endpoint gets adapter EOF | With attach support (2.6.3): last state kept while pinned H verifies live, `observer_connected:false`. Old endpoint: gone until the observer is back |
-| Observer restarts while harness up | Lock, then new record (new instance, new token), then immediate supervisor identity scan (repeated every 2 s while unbound), then shim re-reads the record and reconnects | Re-attached with the **same** H, so the endpoint can tell it is the same process |
+| Observer restarts while harness up | Lock, then new record (new instance, new token), then immediate supervisor identity scan before serving shim connections (repeated every 2 s while unbound), then shim re-reads the record and reconnects | Re-attached with the **same** H, so the endpoint can tell it is the same process; a restarted supervisor-bound wrapper restores its accepted descendant |
 | Both down, start in any order | Observer first -> SEEKING. Harness first -> the shim retries until the record appears; the observer binds through shim or supervisor on start | Converges within 2 s plus the shim backoff (at most 10 s) |
 | Endpoint down or restarting | Observer backoff. Latest state replayed on reconnect | Rebuilt within one backoff interval |
 | Old parent-mode sidecar still present | Lock not held by it, so both could run. The endpoint sees two adapters for one agent. See migration (section 4) | Migration orders steps to avoid this |
@@ -627,7 +627,8 @@ Ordering point: in step 3, the old wrapping sidecar exits together with its chil
 ### 8.1 Go (sidecar)
 - `attach` command, lock, runtime dir and discovery record.
 - Owner-only observer state file (stable observer id, generation counter, last
-  verified identity with its persisted hello `started_at`, atomic write);
+  verified identity with its persisted hello `started_at`, accepted descendant
+  pid and start token for a supervisor-bound wrapper, atomic write);
   `generation` increments on every identity change and never on a same-H
   reconnect.
 - Observer control socket (`observer_hello` / `observer_status` /

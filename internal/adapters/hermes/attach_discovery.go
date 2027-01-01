@@ -55,6 +55,11 @@ type ObserverStateFile struct {
 	ObserverID   string             `json:"observer_id"`
 	Generation   int64              `json:"generation"`
 	LastIdentity *PersistedIdentity `json:"last_identity,omitempty"`
+	// AcceptedDescendant is the pid and start token of the single descendant
+	// shim accepted for the persisted supervisor-bound wrapper identity. It is
+	// restored only together with a rebind of that same last identity and is
+	// cleared when the binding exits or is replaced.
+	AcceptedDescendant *PersistedIdentity `json:"accepted_descendant,omitempty"`
 }
 
 // DefaultAttachStateDir returns the platform default state root for observers.
@@ -368,6 +373,16 @@ func readObserverState(path string) (ObserverStateFile, error) {
 	if st.LastIdentity != nil && st.LastIdentity.StartedAt != "" {
 		if _, err := parsePersistedStartedAt(st.LastIdentity.StartedAt); err != nil {
 			return st, fmt.Errorf("observer state %s: invalid last_identity.started_at: %w", path, err)
+		}
+	}
+	if st.AcceptedDescendant != nil {
+		if st.AcceptedDescendant.PID <= 0 || st.AcceptedDescendant.StartToken == "" {
+			return st, fmt.Errorf("observer state %s has an incomplete accepted_descendant", path)
+		}
+		if st.AcceptedDescendant.StartedAt != "" {
+			if _, err := parsePersistedStartedAt(st.AcceptedDescendant.StartedAt); err != nil {
+				return st, fmt.Errorf("observer state %s: invalid accepted_descendant.started_at: %w", path, err)
+			}
 		}
 	}
 	return st, nil

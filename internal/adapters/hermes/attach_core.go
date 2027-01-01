@@ -121,30 +121,31 @@ type attachCore struct {
 	now  func() time.Time
 	read IdentityReader
 
-	statePath        string
-	persist          func(ObserverStateFile) error
-	parentOf         func(int) (int, error)
-	observerID       string
-	instance         string
-	observerPID      int
-	observerStart    string
-	generation       int64
-	lastIdentity     *PersistedIdentity
-	bound            *attachBinding
-	conflict         bool
-	sessionSeq       int64
-	shimConnected    bool
-	shimSession      string
-	shimConnID       uint64
-	shimConnIdentity AttachIdentity // bound identity attributed to the connection
-	shimPeerIdentity AttachIdentity // actual verified shim process identity
-	lastShimEventAt  time.Time
-	shimSeq          int64
-	hasShimSeq       bool
-	droppedEvents    int64
-	eventsStaleAfter time.Duration
-	exitNotices      []attachExitNotice
-	notify           func()
+	statePath          string
+	persist            func(ObserverStateFile) error
+	parentOf           func(int) (int, error)
+	observerID         string
+	instance           string
+	observerPID        int
+	observerStart      string
+	generation         int64
+	lastIdentity       *PersistedIdentity
+	acceptedDescendant *PersistedIdentity
+	bound              *attachBinding
+	conflict           bool
+	sessionSeq         int64
+	shimConnected      bool
+	shimSession        string
+	shimConnID         uint64
+	shimConnIdentity   AttachIdentity // bound identity attributed to the connection
+	shimPeerIdentity   AttachIdentity // actual verified shim process identity
+	lastShimEventAt    time.Time
+	shimSeq            int64
+	hasShimSeq         bool
+	droppedEvents      int64
+	eventsStaleAfter   time.Duration
+	exitNotices        []attachExitNotice
+	notify             func()
 }
 
 func newAttachCore(cfg *AttachConfig, log *slog.Logger, state ObserverStateFile) (*attachCore, error) {
@@ -182,19 +183,20 @@ func newAttachCore(cfg *AttachConfig, log *slog.Logger, state ObserverStateFile)
 		parentOf = readParentPID
 	}
 	c := &attachCore{
-		log:              log,
-		now:              nowFn,
-		read:             reader,
-		statePath:        statePath,
-		parentOf:         parentOf,
-		observerID:       state.ObserverID,
-		instance:         instance,
-		observerPID:      osGetpid(),
-		observerStart:    startToken,
-		generation:       state.Generation,
-		lastIdentity:     state.LastIdentity,
-		eventsStaleAfter: staleAfter,
-		notify:           cfg.Notify,
+		log:                log,
+		now:                nowFn,
+		read:               reader,
+		statePath:          statePath,
+		parentOf:           parentOf,
+		observerID:         state.ObserverID,
+		instance:           instance,
+		observerPID:        osGetpid(),
+		observerStart:      startToken,
+		generation:         state.Generation,
+		lastIdentity:       state.LastIdentity,
+		acceptedDescendant: state.AcceptedDescendant,
+		eventsStaleAfter:   staleAfter,
+		notify:             cfg.Notify,
 	}
 	c.persist = func(st ObserverStateFile) error {
 		return writeObserverState(c.statePath, st)
@@ -208,11 +210,12 @@ func (c *attachCore) notifyChange() {
 	}
 }
 
-func (c *attachCore) persistState(generation int64, last *PersistedIdentity) error {
+func (c *attachCore) persistState(generation int64, last, accepted *PersistedIdentity) error {
 	return c.persist(ObserverStateFile{
-		ObserverID:   c.observerID,
-		Generation:   generation,
-		LastIdentity: last,
+		ObserverID:         c.observerID,
+		Generation:         generation,
+		LastIdentity:       last,
+		AcceptedDescendant: accepted,
 	})
 }
 
@@ -306,18 +309,28 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 				Identity: id, Source: source, Corroborated: corroborated,
 				supervisorDerived: source == "supervisor",
 			}
+			if c.acceptedDescendant != nil &&
+				c.acceptedDescendant.PID != id.PID &&
+				c.acceptedDescendant.StartToken != "" {
+				accepted := AttachIdentity{
+					PID:        c.acceptedDescendant.PID,
+					StartToken: c.acceptedDescendant.StartToken,
+				}
+				c.bound.acceptedDescendant = &accepted
+			}
 			c.conflict = false
 			outcome = bindNew
 			resetCounters = true
 		} else {
 			newGeneration := c.generation + 1
 			newLast := persistedIdentityFor(id)
-			if err := c.persistState(newGeneration, newLast); err != nil {
+			if err := c.persistState(newGeneration, newLast, nil); err != nil {
 				c.log.Warn("observer state persist failed; refusing binding", "error", err)
 				return bindPersistFailed, 0, false
 			}
 			c.generation = newGeneration
 			c.lastIdentity = newLast
+			c.acceptedDescendant = nil
 			c.bound = &attachBinding{
 				Identity: id, Source: source, Corroborated: corroborated,
 				supervisorDerived: source == "supervisor",
@@ -350,7 +363,16 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			// is the same-H reconnect path without a new hello or generation.
 			// A dead bound wrapper takes the normal dead-binding replacement
 			// path below instead of keeping a dead identity bound.
-			if install != nil {
+			if c.bound.Source == "supervisor" && c.bound.supervisorDerived &&
+				(source == "peer_cred" || source == "token") {
+				// The accepted descendant was restored from persisted state
+				// after an observer restart. Its verified connection upgrades
+				// the supervisor-derived binding to the direct source without
+				// changing the bound wrapper identity or generation.
+				c.bound.Source = source
+				c.bound.Corroborated = corroborated
+				c.bound.supervisorDerived = false
+			} else if install != nil {
 				c.bound.Corroborated = corroborated
 			}
 			outcome = bindReconnect
@@ -370,6 +392,16 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			// first shim connection upgrades the reported source and records
 			// the single accepted descendant for later same-H reconnects.
 			accepted := id
+			persistedAccepted := &PersistedIdentity{PID: id.PID, StartToken: id.StartToken}
+			last := c.lastIdentity
+			if last == nil {
+				last = persistedIdentityFor(cur)
+			}
+			if err := c.persistState(c.generation, last, persistedAccepted); err != nil {
+				c.log.Warn("observer state persist failed; refusing descendant acceptance", "error", err)
+				return bindPersistFailed, 0, false
+			}
+			c.acceptedDescendant = persistedAccepted
 			c.bound.acceptedDescendant = &accepted
 			c.bound.Source = "peer_cred"
 			c.bound.Corroborated = corroborated
@@ -381,7 +413,7 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 		} else {
 			newGeneration := c.generation + 2
 			newLast := persistedIdentityFor(id)
-			if err := c.persistState(newGeneration, newLast); err != nil {
+			if err := c.persistState(newGeneration, newLast, nil); err != nil {
 				c.log.Warn("observer state persist failed; refusing replacement", "error", err)
 				return bindPersistFailed, 0, false
 			}
@@ -390,6 +422,7 @@ func (c *attachCore) admitShimLocked(id AttachIdentity, source string, install *
 			c.exitNotices = append(c.exitNotices, attachExitNotice{Identity: old.Identity, At: now, Via: "poll"})
 			c.generation = newGeneration
 			c.lastIdentity = newLast
+			c.acceptedDescendant = nil
 			c.bound = &attachBinding{
 				Identity: id, Source: source, Corroborated: corroborated,
 				supervisorDerived: source == "supervisor",
@@ -536,7 +569,7 @@ func (c *attachCore) pollExitAndReset(now time.Time, reset func(), onShimDisconn
 		newLast = &updated
 	}
 	newGeneration := c.generation + 1
-	if err := c.persistState(newGeneration, newLast); err != nil {
+	if err := c.persistState(newGeneration, newLast, nil); err != nil {
 		c.log.Warn("observer state persist failed; deferring exit publication", "error", err)
 		c.mu.Unlock()
 		return false, 0
@@ -547,6 +580,7 @@ func (c *attachCore) pollExitAndReset(now time.Time, reset func(), onShimDisconn
 	c.exitNotices = append(c.exitNotices, attachExitNotice{Identity: cur, At: now, Via: "poll"})
 	c.generation = newGeneration
 	c.lastIdentity = newLast
+	c.acceptedDescendant = nil
 	c.bound = nil
 	c.conflict = false
 	c.shimConnected = false

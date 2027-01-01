@@ -822,9 +822,19 @@ child) and a verified same-user shim connects from a bounded parent-pid
 descendant of that bound pid, the observer keeps the bound supervisor pid,
 start token and start time, attaches the shim to that binding, and upgrades
 the reported source to `peer_cred` with full observation and
-`shim_missing:false`. An unrelated live pid is still rejected as an identity
-conflict, and a shim that fails required supervisor corroboration is still
-rejected. Unreadable or ambiguous
+`shim_missing:false`. On observer start, when supervisor discovery is enabled,
+the initial supervisor pass runs before the observer serves shim connections,
+so a reconnecting descendant shim after an observer restart is admitted
+against the rebound supervisor wrapper instead of becoming the reported
+identity; if no supervisor identity is found, or corroboration is off, unbound
+shim admission works as before. Once accepted, the descendant pid and start
+token are persisted in the state file with the bound identity and restored only
+when the same wrapper identity is rebound across a restart, so a sibling
+descendant is rejected as a conflict and only the same pid and start token
+reconnects; the persisted descendant is cleared when the binding exits or is
+replaced. An unrelated live pid is still rejected as an identity conflict, and
+a shim that fails required supervisor corroboration is still rejected.
+Unreadable or ambiguous
 supervisor state fails closed and binds nothing. The observer keeps reporting
 liveness for the bound harness when the shim disconnects: its `runtime` update
 switches to `observation:"liveness_only"` with `shim_missing:true`, and a
@@ -835,7 +845,8 @@ immediately, without a 120 s delay. The endpoint passes those members through
 the snapshot unchanged; neither changes agent liveness. `liveness_only` is live
 but degraded, and `doctor` refuses it so an operator sees a missing or broken
 shim. The observer state file persists the bound harness identity together
-with the `agent_started_at` value already sent to the endpoint. When a
+with the `agent_started_at` value already sent to the endpoint, plus the
+accepted descendant pid and start token for a supervisor-bound wrapper. When a
 restarted observer rebinds the same PID and start token (from supervisor
 discovery or a shim reconnect), it reuses that persisted start time, so a
 same-H reattach during observer-down grace keeps a stable

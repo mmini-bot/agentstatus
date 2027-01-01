@@ -23,9 +23,9 @@ func (rt *attachRuntime) supervisorDiscoveryEnabled() bool {
 }
 
 // supervisorLoop discovers and binds a harness identity from the native
-// supervisor while the observer is unbound. It scans once immediately so an
-// observer restart while the harness stays up re-attaches without waiting for
-// the first tick, then every bounded interval and after exit notifications.
+// supervisor while the observer is unbound. RunAttach runs the initial scan
+// before serving shim connections; the loop then scans every bounded interval
+// and after exit notifications.
 func (rt *attachRuntime) supervisorLoop(ctx context.Context) {
 	if !rt.supervisorDiscoveryEnabled() {
 		return
@@ -34,7 +34,6 @@ func (rt *attachRuntime) supervisorLoop(ctx context.Context) {
 	if interval <= 0 {
 		interval = DefaultSupervisorPollInterval
 	}
-	rt.supervisorScanOnce()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
